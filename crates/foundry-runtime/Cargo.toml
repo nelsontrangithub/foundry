@@ -1,0 +1,19 @@
+[package]
+name = "foundry-runtime"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+publish = false
+
+[features]
+test-support = ["foundry-core/test-support"]
+
+[dependencies]
+serde_json.workspace = true
+base64 = "0.22"
+async-channel = "2"
+foundry-core = { path = "../foundry-core" }
+
+[dev-dependencies]
+tempfile = "3"
+foundry-core = { path = "../foundry-core", features = ["test-support"] }

@@ -1,0 +1,674 @@
+//! Native provider transports with bounded process and network output.
+//! Blocking work belongs to a worker; never call `run` from a render/input handler.
+pub(crate) mod copilot;
+use crate::agent::{AccessMode, Approval, Control, Decision, Settings, TurnMetrics};
+use crate::tool::{ToolCall, ToolState};
+use crate::{process, transcript::snapshot_remainder};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex,
+};
+use std::thread;
+use std::time::{Duration, Instant};
+
+mod acp;
+mod commands;
+pub use commands::{
+    compact, discover_commands, native_invocation, native_prompt, prepare_prompt, supports_compact,
+    NativeCommand, NativeSubcommand,
+};
+mod attachments;
+mod claude;
+mod codex;
+mod codex_text;
+mod compaction;
+mod follow_up;
+mod frames;
+mod lifecycle;
+mod limits;
+mod output;
+mod parked;
+mod pi;
+pub fn configure_idle_agents(limit: usize) {
+    parked::configure(limit);
+}
+pub fn keep_idle_agents(ids: Vec<i64>) {
+    parked::keep(ids);
+}
+pub(crate) fn discard_worktree(path: &Path) {
+    parked::discard_worktree(path);
+}
+pub fn forget_session(kind: Kind, provider_id: &str, account_id: &str, cwd: &Path) {
+    parked::forget_session(kind, provider_id, account_id, cwd);
+}
+mod questions;
+mod rewind;
+mod runner;
+mod tasks;
+mod text_output;
+pub use rewind::{prepare_rewind, supports_rewind, PreparedRewind, RewindError};
+pub(crate) use runner::catalog_for;
+pub use runner::{
+    run, run_restricted_text, run_text, run_text_with_timeout, run_with_controls,
+    supports_text_only,
+};
+use runner::{run_operation, Operation};
+#[cfg(test)]
+mod text_tests;
+pub use crate::cli::{resolve, resolve_auto};
+pub use crate::kind::Kind;
+
+const TICK: Duration = Duration::from_millis(16);
+
+#[derive(Clone, Debug)]
+pub struct Request {
+    pub kind: Kind,
+    pub binary: PathBuf,
+    pub cwd: PathBuf,
+    pub prompt: String,
+    pub provider_id: Option<String>,
+    pub model: Option<String>,
+    pub settings: Settings,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Ready,
+    Commands(Vec<NativeCommand>),
+    /// Synchronous admission before a follow-up can reach provider input.
+    FollowUpDispatch(crate::follow_up::Message),
+    FollowUp(crate::follow_up::Message),
+    FollowUpFailed {
+        id: String,
+        error: String,
+    },
+    SessionId(String),
+    TurnId(String),
+    Model(String),
+    Context {
+        used: Option<u64>,
+        window: Option<u64>,
+    },
+    Metrics(TurnMetrics),
+    Approval(Approval),
+    ApprovalResolved(String),
+    Question(crate::agent::Question),
+    QuestionResolved(String),
+    BeginAssistant,
+    Text(String),
+    Reasoning(String),
+    Tool(ToolCall),
+    Status(String),
+    UsageLimited(crate::limit::Limit),
+    Interjection {
+        text: String,
+        custom_type: String,
+        severity: Option<String>,
+    },
+    ConfigChanged {
+        model: Option<String>,
+        model_settings: HashMap<String, String>,
+    },
+    Done,
+}
+
+fn codex_error(error: &Value, fallback: &str) -> String {
+    let message = error["message"].as_str().unwrap_or(fallback);
+    if error["codexErrorInfo"] == "usageLimitExceeded" {
+        format!("Usage limit reached: {message}")
+    } else {
+        message.into()
+    }
+}
+
+fn write_json(out: &mut impl Write, value: Value) -> Result<(), String> {
+    let mut frame = serde_json::to_vec(&value).map_err(|e| e.to_string())?;
+    frame.push(b'\n');
+    out.write_all(&frame)
+        .and_then(|_| out.flush())
+        .map_err(|e| e.to_string())
+}
+
+enum DecodedFrame {
+    Events(Vec<Event>),
+    ToolOutput { id: String, bytes: usize },
+}
+
+impl From<Vec<Event>> for DecodedFrame {
+    fn from(events: Vec<Event>) -> Self {
+        Self::Events(events)
+    }
+}
+
+struct ApprovalDetails<'a> {
+    kind: &'a str,
+    detail: String,
+}
+
+/// State machine is deliberately testable without spawning a provider.
+struct Protocol {
+    initialized: bool,
+    compact: bool,
+    command_probe: bool,
+    compact_confirmed: bool,
+    active_turn: Option<String>,
+    previous_turn: Option<String>,
+    interrupt_id: Option<String>,
+    claude_prompt_sent: bool,
+    claude_result_seen: bool,
+    claude_usage_limit: Option<crate::limit::Limit>,
+    claude_resume_at: Option<Instant>,
+    follow_up_ready: bool,
+    steering: HashMap<String, (crate::follow_up::Message, Instant)>,
+    request: Request,
+    emitted: HashMap<String, String>,
+    claude_message: usize,
+    begun: bool,
+    done: bool,
+    tools: HashMap<String, ToolCall>,
+    tool_output: HashMap<String, output::OutputTail>,
+    active_compaction: Option<String>,
+    activities: tasks::Activities,
+    /// Streaming tool id and its partial input JSON, by content block index.
+    claude_tools: HashMap<u64, (String, String)>,
+    text_key: Option<String>,
+    approvals: HashMap<String, (Value, String, Value)>,
+    metrics: TurnMetrics,
+    usage_total: u64,
+    acp: acp::State,
+    pi: pi::State,
+    probe: bool,
+    catalog_result: Option<Value>,
+    questions: HashMap<String, (Value, String, Value, crate::agent::Question)>,
+    question_order: std::collections::VecDeque<String>,
+    visible_question: Option<String>,
+    async_question_items: std::collections::HashSet<String>,
+    async_answers: HashMap<String, (Value, String, Value, crate::agent::Question)>,
+    restricted_output: Option<text_output::Output>,
+}
+impl Protocol {
+    fn new(request: Request) -> Self {
+        Self {
+            request,
+            initialized: false,
+            compact: false,
+            command_probe: false,
+            compact_confirmed: false,
+            active_turn: None,
+            previous_turn: None,
+            interrupt_id: None,
+            claude_prompt_sent: false,
+            claude_result_seen: false,
+            claude_usage_limit: None,
+            claude_resume_at: None,
+            follow_up_ready: false,
+            steering: HashMap::new(),
+            emitted: HashMap::new(),
+            claude_message: 0,
+            begun: false,
+            done: false,
+            tools: HashMap::new(),
+            tool_output: HashMap::new(),
+            active_compaction: None,
+            activities: tasks::Activities::default(),
+            claude_tools: HashMap::new(),
+            text_key: None,
+            approvals: HashMap::new(),
+            metrics: TurnMetrics::default(),
+            usage_total: 0,
+            acp: Default::default(),
+            pi: Default::default(),
+            probe: false,
+            catalog_result: None,
+            questions: HashMap::new(),
+            question_order: Default::default(),
+            visible_question: None,
+            async_question_items: Default::default(),
+            async_answers: HashMap::new(),
+            restricted_output: None,
+        }
+    }
+    fn text(&mut self, key: &str, text: &str, snapshot: bool, events: &mut Vec<Event>) {
+        if self.restricted_output.is_some() {
+            return;
+        }
+        let already = self.emitted.entry(key.to_owned()).or_default();
+        let text = if snapshot {
+            snapshot_remainder(already, text)
+        } else {
+            text
+        };
+        if text.is_empty() {
+            return;
+        }
+        already.push_str(text);
+        let text = text.to_owned();
+        if self.text_key.as_deref() != Some(key) {
+            events.push(Event::BeginAssistant);
+            self.begun = true;
+            self.text_key = Some(key.to_owned());
+        }
+        events.push(Event::Text(text));
+    }
+    fn decode_frame(&mut self, v: Value, stdin: &mut impl Write) -> Result<DecodedFrame, String> {
+        if self.request.kind == Kind::Codex {
+            if let Some(frame) = self.codex_intercept(&v, stdin)? {
+                return Ok(frame);
+            }
+        }
+        if self.request.kind == Kind::Claude {
+            if v["type"] == "control_cancel_request" {
+                return Ok(self.claude_cancel(&v).into());
+            }
+            if v["type"] == "control_response"
+                || (v["type"] == "system"
+                    && matches!(v["subtype"].as_str(), Some("init" | "initialized")))
+            {
+                self.claude_prompt(stdin)?;
+            }
+            self.claude_message_start(&v);
+        }
+        let mut activity_events = Vec::new();
+        if self.activity(&v, &mut activity_events) {
+            return Ok(activity_events.into());
+        }
+        if let Some(output) = &mut self.restricted_output {
+            output.receive(&v)?;
+        }
+        if let Some(events) = self.steer_response(&v) {
+            return Ok(events.into());
+        }
+        let mut started_turn = None;
+        if self.request.kind == Kind::Codex {
+            if v["id"] == 2 {
+                if let Some(id) = v["result"]["thread"]["id"].as_str() {
+                    if self.compact && self.request.provider_id.as_deref() != Some(id) {
+                        return Err("Codex resumed a different thread during compaction.".into());
+                    }
+                    self.request.provider_id = Some(id.into());
+                }
+            }
+            if v["method"] == "turn/started" || v["id"] == 3 {
+                let turn = if v["id"] == 3 {
+                    &v["result"]["turn"]
+                } else {
+                    &v["params"]["turn"]
+                };
+                if let Some(id) = turn["id"].as_str() {
+                    if self.active_turn.as_deref() != Some(id) {
+                        started_turn = Some(id.to_owned());
+                    }
+                    self.active_turn = Some(id.into());
+                }
+            }
+        }
+        if (self.request.kind == Kind::Claude && v["type"] == "system" && v["subtype"] == "init")
+            || (matches!(self.request.kind, Kind::Pi | Kind::Omp) && v["type"] == "agent_start")
+        {
+            self.follow_up_ready = true;
+        }
+        let mut events = activity_events;
+        if let Some(id) = started_turn {
+            events.push(Event::TurnId(id));
+        }
+        if self.request.kind == Kind::Claude && v["type"] == "system" {
+            if v["status"] == "compacting" {
+                self.compaction(None, ToolState::Running, &mut events);
+            } else if v["subtype"]
+                .as_str()
+                .is_some_and(|subtype| subtype.starts_with("compact"))
+            {
+                self.compaction(None, ToolState::Completed, &mut events);
+            }
+        }
+        if let Some(commands) = self.command_updates(&v) {
+            events.push(Event::Commands(commands));
+        }
+        if self.request.kind == Kind::Codex {
+            self.codex_async_questions(&v, &mut events, stdin)?;
+        }
+        if self.compact
+            && self.request.kind == Kind::Claude
+            && v["type"] == "system"
+            && v["subtype"]
+                .as_str()
+                .is_some_and(|s| s.starts_with("compact"))
+        {
+            self.compact_confirmed = true;
+        }
+        match self.request.kind {
+            Kind::Codex => {
+                return self.codex_frame(v, events, stdin);
+            }
+            Kind::Claude => {
+                return self.claude_frame(v, events, stdin);
+            }
+            kind if kind.is_pi() => events.extend(self.pi_frame(v, stdin)?),
+            _ => events.extend(self.acp_frame(v, stdin)?),
+        }
+        Ok(events.into())
+    }
+    #[cfg(test)]
+    fn frame(&mut self, value: Value, stdin: &mut impl Write) -> Result<Vec<Event>, String> {
+        match self.decode_frame(value, stdin)? {
+            DecodedFrame::Events(events) => Ok(events),
+            DecodedFrame::ToolOutput { id, .. } => Ok(self
+                .tool_snapshot(&id)
+                .map(Event::Tool)
+                .into_iter()
+                .collect()),
+        }
+    }
+    fn tool_snapshot(&self, id: &str) -> Option<ToolCall> {
+        let mut tool = self.tools.get(id)?.clone();
+        if let Some(output) = self.tool_output.get(id) {
+            tool.output = output.snapshot();
+        }
+        Some(tool)
+    }
+
+    fn approval(
+        &mut self,
+        wire: Value,
+        request: Value,
+        details: ApprovalDetails<'_>,
+        stdin: &mut impl Write,
+        events: &mut Vec<Event>,
+    ) -> Result<(), String> {
+        let ApprovalDetails { kind, detail } = details;
+        let id = wire.to_string();
+        let title = if kind == "claude" {
+            format!("Allow {}?", request["tool_name"].as_str().unwrap_or("tool"))
+        } else if kind.contains("fileChange") || kind == "applyPatchApproval" {
+            "Allow file changes?".into()
+        } else if kind.contains("permissions") {
+            "Allow additional permissions?".into()
+        } else {
+            "Allow this command?".into()
+        };
+        let mut detail =
+            if let Some(tool) = request["itemId"].as_str().and_then(|id| self.tools.get(id)) {
+                let detail = if detail.is_empty() {
+                    tool.summary().1
+                } else {
+                    detail
+                };
+                let streamed = self
+                    .tool_output
+                    .get(&tool.id)
+                    .map(output::OutputTail::snapshot);
+                let output = streamed.as_deref().unwrap_or(&tool.output);
+                if output.is_empty() {
+                    detail
+                } else {
+                    format!("{detail}\n\n{output}")
+                }
+            } else {
+                detail
+            };
+        if detail.is_empty() {
+            detail = request
+                .get("permissions")
+                .and_then(|p| serde_json::to_string_pretty(p).ok())
+                .unwrap_or_else(|| "The agent is requesting permission to continue.".into());
+        }
+        self.approvals
+            .insert(id.clone(), (wire, kind.into(), request));
+        if self.request.settings.plan || self.request.settings.access == AccessMode::ReadOnly {
+            return self.respond(
+                Control {
+                    id,
+                    decision: Decision::Deny,
+                },
+                stdin,
+            );
+        }
+        let file_change = kind.contains("fileChange") || kind == "applyPatchApproval";
+        let permissions = kind.contains("permissions");
+        if self.request.settings.access == AccessMode::FullAccess
+            || (self.request.kind == Kind::Codex
+                && self.request.settings.access == AccessMode::AutoAcceptEdits
+                && file_change)
+            || (self.request.kind == Kind::Codex
+                && permissions
+                && matches!(
+                    self.request.settings.access,
+                    AccessMode::Auto | AccessMode::AutoAcceptEdits
+                ))
+        {
+            return self.respond(
+                Control {
+                    id,
+                    decision: Decision::Allow,
+                },
+                stdin,
+            );
+        }
+        events.push(Event::Approval(Approval {
+            id,
+            title,
+            detail,
+            can_remember: self.request.kind != Kind::Codex && !file_change,
+        }));
+        Ok(())
+    }
+    fn respond(&mut self, control: Control, stdin: &mut impl Write) -> Result<(), String> {
+        if matches!(control.decision, Decision::KeepOpen) {
+            if let Some((_, _, _, question)) = self.questions.get_mut(&control.id) {
+                question.auto_resolve_at = None;
+            }
+            return Ok(());
+        }
+        if let Some((wire, kind, request, mut question)) = self.questions.remove(&control.id) {
+            if self.visible_question.as_deref() == Some(control.id.as_str()) {
+                self.visible_question = None;
+            }
+            if kind == "codex-async" {
+                if let Decision::Answer(answers) = &control.decision {
+                    let text = question
+                        .items
+                        .iter()
+                        .zip(answers)
+                        .filter(|(_, a)| !a.is_empty())
+                        .map(|(q, a)| format!("{}\n{}", q.prompt, a.join("\n")))
+                        .collect::<Vec<_>>()
+                        .join("\n\n");
+                    if !text.is_empty() && request["turnId"].as_str() == self.active_turn.as_deref()
+                    {
+                        question.auto_resolve_at = None;
+                        let id = format!("native-answer-{}-{}", question.id, crate::time::now_ms());
+                        write_json(
+                            stdin,
+                            json!({"id":id,"method":"turn/steer","params":{"threadId":request["threadId"],"expectedTurnId":request["turnId"],"input":[{"type":"text","text":text}]}}),
+                        )?;
+                        self.async_answers
+                            .insert(id, (wire, kind, request, question));
+                    }
+                }
+                return Ok(());
+            }
+            return questions::respond(stdin, wire, &kind, &request, &question, control.decision);
+        }
+        let Some((wire, kind, request)) = self.approvals.remove(&control.id) else {
+            return Ok(());
+        };
+        let allow = matches!(control.decision, Decision::Allow | Decision::Session);
+        let session = matches!(control.decision, Decision::Session);
+        if kind == "acp" {
+            return acp::respond(stdin, wire, &request, control.decision);
+        }
+        if kind == "codex-mcp" {
+            return write_json(
+                stdin,
+                json!({"id":wire,"result":{"action":if allow {"accept"} else {"decline"},"content":if allow {request["nativeContent"].clone()} else {Value::Null},"_meta":null}}),
+            );
+        }
+        if kind == "pi" {
+            return write_json(
+                stdin,
+                json!({"type":"extension_ui_response","id":wire,"confirmed":allow,"cancelled":!allow}),
+            );
+        }
+        if kind == "claude" {
+            let mut response = if allow {
+                json!({"behavior":"allow","updatedInput":request["input"]})
+            } else {
+                json!({"behavior":"deny","message":"Denied by the user"})
+            };
+            if session && allow {
+                if let Some(suggestions) = request.get("permission_suggestions") {
+                    response["updatedPermissions"] = suggestions.clone();
+                }
+            }
+            write_json(
+                stdin,
+                json!({"type":"control_response","response":{"subtype":"success","request_id":wire,"response":response}}),
+            )
+        } else {
+            let result = if kind.contains("permissions") {
+                json!({"permissions": if allow { request["permissions"].clone() } else { json!({}) }, "scope":if self.request.settings.access == AccessMode::FullAccess { "session" } else { "turn" }})
+            } else if kind == "execCommandApproval" || kind == "applyPatchApproval" {
+                json!({"decision":if !allow { "denied" } else if session { "approved_for_session" } else { "approved" }})
+            } else {
+                json!({"decision":if !allow { "decline" } else { "accept" }})
+            };
+            write_json(stdin, json!({"id":wire,"result":result}))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+mod process_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    fn fixture(script: &str) -> (tempfile::TempDir, Request) {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("provider");
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let request = Request {
+            kind: Kind::Codex,
+            binary: path,
+            cwd: tmp.path().into(),
+            prompt: "hello".into(),
+            provider_id: None,
+            model: None,
+            settings: Default::default(),
+        };
+        (tmp, request)
+    }
+    #[test]
+    fn cancellation_reaps_child_and_descendant_promptly() {
+        for kind in Kind::ALL {
+            let (_tmp, mut request) =
+                fixture("#!/bin/sh\nsleep 30 &\nprintf ready > ready\nwait\n");
+            request.kind = kind;
+            request.settings.access = AccessMode::ReadOnly;
+            let ready = request.cwd.join("ready");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stop = cancel.clone();
+            let timer = thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !ready.exists() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                let started = ready.exists();
+                let stopped_at = Instant::now();
+                stop.store(true, Ordering::Relaxed);
+                (started, stopped_at)
+            });
+            assert_eq!(run(request, cancel, |_| Ok(())).unwrap_err(), "Stopped");
+            let (started, stopped_at) = timer.join().unwrap();
+            assert!(started, "{} fixture did not start", kind.label());
+            assert!(
+                stopped_at.elapsed() < Duration::from_secs(2),
+                "{} cancellation must not wait on provider output",
+                kind.label()
+            );
+        }
+    }
+    #[test]
+    fn crash_preserves_coalesced_partial_text() {
+        let (_tmp, request) = fixture(
+            "#!/bin/sh\nIFS= read -r init\nprintf '%s\\n' '{\"method\":\"item/agentMessage/delta\",\"params\":{\"itemId\":\"a\",\"delta\":\"partial\"}}'\n",
+        );
+        let mut text = String::new();
+        let result = run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                if let Event::Text(t) = event {
+                    text.push_str(&t);
+                }
+            }
+            Ok(())
+        });
+        assert!(result.unwrap_err().contains("exited"));
+        assert_eq!(text, "partial");
+    }
+    #[test]
+    fn large_history_and_tool_frames_complete_the_turn() {
+        let (_tmp, mut request) = fixture(
+            r#"#!/usr/bin/env python3
+import json, sys
+payload = 'x' * (3 * 1024 * 1024) + 'end'
+def send(value):
+    print(json.dumps(value), flush=True)
+for line in sys.stdin:
+    value = json.loads(line)
+    if value.get('id') == 1:
+        send({'id': 1, 'result': {}})
+    elif value.get('id') == 2:
+        assert value['method'] == 'thread/resume'
+        send({'id': 2, 'result': {'thread': {'id': 'large-thread', 'turns': [
+            {'items': [{'id': 'history', 'type': 'agentMessage', 'text': payload}]}
+        ]}}})
+    elif value.get('id') == 3:
+        send({'method': 'item/started', 'params': {'item': {
+            'id': 'large-tool', 'type': 'commandExecution', 'command': 'large output', 'status': 'inProgress'
+        }}})
+        send({'method': 'item/completed', 'params': {'item': {
+            'id': 'large-tool', 'type': 'commandExecution', 'status': 'completed', 'aggregatedOutput': payload
+        }}})
+        send({'method': 'item/agentMessage/delta', 'params': {'itemId': 'answer', 'delta': 'Complete'}})
+        send({'method': 'turn/completed', 'params': {'turn': {'status': 'completed'}}})
+"#,
+        );
+        request.provider_id = Some("large-thread".into());
+        let mut text = String::new();
+        let mut output = String::new();
+        let mut done = false;
+        run(request, Arc::new(AtomicBool::new(false)), |events| {
+            for event in events {
+                match event {
+                    Event::Text(delta) => text.push_str(&delta),
+                    Event::Tool(tool)
+                        if tool.id == "large-tool" && tool.state == ToolState::Completed =>
+                    {
+                        output = tool.output;
+                    }
+                    Event::Done => done = true,
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(text, "Complete");
+        assert!(output.ends_with("end"));
+        assert!(done);
+    }
+
+    #[test]
+    fn malformed_provider_json_fails() {
+        let (_tmp, request) = fixture("#!/bin/sh\nIFS= read -r init\nprintf '{invalid json\\n'\n");
+        let error = run(request, Arc::new(AtomicBool::new(false)), |_| Ok(())).unwrap_err();
+        assert!(error.starts_with("Invalid provider JSON:"), "{error}");
+    }
+}

@@ -1,0 +1,66 @@
+.env
+.env.*
+*.key
+*.key.pub
+*.pem
+*.p8
+*.p12
+*.pfx
+*.cer
+*.certSigningRequest
+*.keystore
+*.jks
+id_rsa*
+id_ed25519*
+node_modules/
+build/
+target/
+coverage/
+*.dmg
+*.app/
+*.tar.gz
+!vendor/libghostty-vt/source.tar.gz
+!vendor/libghostty-vt/dependencies.tar.gz
+*.zip
+latest.json
+logs/
+*.log
+npm-debug.log*
+*.local
+.idea/
+.vscode/settings.json
+.vscode/launch.json
+.vscode/tasks.json
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Patches for review, never pushed
+/.work/
+
+# Local visual checks and design detector cache
+/output/
+/design-qa.md
+
+# Python tooling caches
+__pycache__/
+*.py[cod]
+
+# Local agent state
+.claude/
+.impeccable/
+
+# Databases and native tooling output
+*.db
+*.db-shm
+*.db-wal
+DerivedData/
+xcuserdata/
+.swiftpm/
+
+# Editor leftovers
+*.swp
+*~
+*.orig
+*.rej
