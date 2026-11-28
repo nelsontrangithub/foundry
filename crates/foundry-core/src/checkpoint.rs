@@ -792,19 +792,14 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     let index = index_dir.path().join("index");
     let run = |args: &[&str]| {
         checked_output(
-            git_command(root, args)
-                .env("GIT_INDEX_FILE", &index)
+            private_index_git(root, &index, args)
                 .env("GIT_AUTHOR_NAME", "foundry")
                 .env("GIT_AUTHOR_EMAIL", "checkpoint@foundry.local")
                 .env("GIT_COMMITTER_NAME", "foundry")
                 .env("GIT_COMMITTER_EMAIL", "checkpoint@foundry.local"),
         )
     };
-    if run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        run(&["read-tree", "HEAD"])?;
-    } else {
-        run(&["read-tree", "--empty"])?;
-    }
+    seed_index(root, &index)?;
     let durable = [
         "-c",
         "core.fsync=objects,reference",
@@ -831,6 +826,74 @@ fn capture_workspace(root: &Path, reference: &str) -> Result<String, String> {
     ]
     .concat())?;
     Ok(commit.trim().to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum IndexSeed {
+    Copied,
+    Fresh,
+}
+
+/// Git against the checkpoint's private index, never the repository's own.
+/// Split-index mode stays off so writing the private index never adds shared
+/// index files to the repository's Git directory.
+fn private_index_git(root: &Path, index: &Path, args: &[&str]) -> Command {
+    let mut command = git_command(root, &[&["-c", "core.splitIndex=false"], args].concat());
+    command.env("GIT_INDEX_FILE", index);
+    command
+}
+
+/// Starts the private index at `HEAD`'s entries. A bare `read-tree HEAD` has no
+/// cached file stats, so `add -A` would hash every tracked file, which takes
+/// tens of seconds in a large checkout before the provider can start. Seeding
+/// from a copy of the repository's index keeps those stats, so Git rereads only
+/// files that changed. Any failure on that path falls back to the bare read.
+fn seed_index(root: &Path, index: &Path) -> Result<IndexSeed, String> {
+    let git = |args: &[&str]| checked_output(&mut private_index_git(root, index, args));
+    let head = run_git(root, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    if head && copy_index(root, index).unwrap_or(false) {
+        // `--reset` keeps exactly HEAD's paths, as the bare read would, reusing
+        // the copy's stats where content matches and dropping conflict stages.
+        let entries =
+            git(&["read-tree", "--reset", "HEAD"]).and_then(|_| git(&["ls-files", "-v", "-z"]));
+        // Assume-unchanged (lowercase tag) and skip-worktree (`S`) entries
+        // would hide edits from `add -A`.
+        let hides_edits = |entry: &[u8]| {
+            entry
+                .first()
+                .is_some_and(|tag| tag.is_ascii_lowercase() || *tag == b'S')
+        };
+        if entries.is_ok_and(|entries| !entries.split(|byte| *byte == 0).any(hides_edits)) {
+            return Ok(IndexSeed::Copied);
+        }
+        std::fs::remove_file(index).map_err(|e| e.to_string())?;
+    }
+    git(&["read-tree", if head { "HEAD" } else { "--empty" }])?;
+    Ok(IndexSeed::Fresh)
+}
+
+/// Copies the repository's index to `to`, keeping its modification time. Git
+/// rereads entries saved in the same instant as their index because cached
+/// stats cannot rule out a later edit; a newer time on the copy would make Git
+/// trust them. Returns false when the repository has no index yet.
+fn copy_index(root: &Path, to: &Path) -> Result<bool, String> {
+    let path = String::from_utf8(run_git(root, &["rev-parse", "--git-path", "index"])?)
+        .map_err(|e| e.to_string())?;
+    let mut source = match std::fs::File::open(root.join(path.trim_end_matches(['\r', '\n']))) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.to_string()),
+    };
+    // Git replaces its index by rename, so one open file is one consistent
+    // version for both the time and the bytes.
+    let modified = source
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .map_err(|e| e.to_string())?;
+    let mut copy = std::fs::File::create_new(to).map_err(|e| e.to_string())?;
+    std::io::copy(&mut source, &mut copy).map_err(|e| e.to_string())?;
+    copy.set_modified(modified).map_err(|e| e.to_string())?;
+    Ok(true)
 }
 
 fn changes(root: &Path, turn: &RecordedTurn, pathspec: &str) -> Result<Vec<Change>, String> {

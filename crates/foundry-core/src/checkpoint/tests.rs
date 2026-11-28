@@ -693,3 +693,116 @@ fn stale_actions_cannot_mutate_the_successor_and_archived_review_stays_exact() {
     );
     assert_eq!(f.store.status("session", f.cwd()).unwrap().files.len(), 1);
 }
+
+fn snapshot_tree(repo: &Path) -> String {
+    let commit = capture_workspace(repo, "refs/foundry/test/snapshot").unwrap();
+    let tree = run_git(repo, &["rev-parse", &format!("{commit}^{{tree}}")]).unwrap();
+    String::from_utf8(tree).unwrap().trim().to_string()
+}
+
+/// What a private index read straight from `HEAD` records, hashing every file.
+fn reference_tree(repo: &Path) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let index = dir.path().join("index");
+    let git = |args: &[&str]| checked_output(&mut private_index_git(repo, &index, args)).unwrap();
+    git(&["read-tree", "HEAD"]);
+    git(&["add", "-A", "--", "."]);
+    String::from_utf8(git(&["write-tree"]))
+        .unwrap()
+        .trim()
+        .to_string()
+}
+
+fn snapshot_text(repo: &Path, path: &str) -> String {
+    let tree = snapshot_tree(repo);
+    String::from_utf8(run_git(repo, &["cat-file", "-p", &format!("{tree}:{path}")]).unwrap())
+        .unwrap()
+}
+
+fn set_modified(path: &Path, time: std::time::SystemTime) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(time)
+        .unwrap();
+}
+
+#[test]
+fn snapshots_reuse_the_repository_index_instead_of_rehashing_every_file() {
+    let f = Fixture::new();
+    f.write("a.txt", "changed\n");
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        seed_index(&f.repo, &dir.path().join("index")).unwrap(),
+        IndexSeed::Copied
+    );
+    assert_eq!(snapshot_tree(&f.repo), reference_tree(&f.repo));
+}
+
+#[test]
+fn snapshots_start_from_head_paths_whatever_the_index_has_staged() {
+    let f = Fixture::new();
+    f.write(".gitignore", "*.log\ndelete.txt\n");
+    f.write("forced.log", "staged although ignored\n");
+    run_git(&f.repo, &["add", "-f", "forced.log"]).unwrap();
+    run_git(&f.repo, &["rm", "-q", "--cached", "delete.txt"]).unwrap();
+    f.write("a.txt", "staged\n");
+    run_git(&f.repo, &["add", "a.txt"]).unwrap();
+    f.write("a.txt", "staged\nthen edited\n");
+    assert_eq!(snapshot_tree(&f.repo), reference_tree(&f.repo));
+}
+
+#[test]
+fn entries_git_is_told_to_ignore_fall_back_to_hashing_every_file() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let f = Fixture::new();
+        run_git(&f.repo, &["update-index", flag, "a.txt"]).unwrap();
+        f.write("a.txt", "edited while hidden\n");
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            seed_index(&f.repo, &dir.path().join("index")).unwrap(),
+            IndexSeed::Fresh,
+            "{flag}"
+        );
+        assert_eq!(
+            snapshot_text(&f.repo, "a.txt"),
+            "edited while hidden\n",
+            "{flag}"
+        );
+    }
+}
+
+#[test]
+fn files_saved_in_the_same_instant_as_the_index_are_still_reread() {
+    let f = Fixture::new();
+    // Without ctime, size and mtime are all Git has; only its same-instant
+    // recheck can notice an edit that keeps both.
+    run_git(&f.repo, &["config", "core.trustctime", "false"]).unwrap();
+    let instant = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    set_modified(&f.repo.join("a.txt"), instant);
+    run_git(&f.repo, &["update-index", "--refresh"]).unwrap();
+    f.write("a.txt", "modified\n");
+    set_modified(&f.repo.join("a.txt"), instant);
+    set_modified(&f.repo.join(".git/index"), instant);
+    assert_eq!(snapshot_text(&f.repo, "a.txt"), "modified\n");
+}
+
+#[test]
+fn snapshots_record_an_unresolved_merge_as_it_is_on_disk() {
+    let f = Fixture::new();
+    run_git(&f.repo, &["switch", "-q", "-c", "other"]).unwrap();
+    f.write("a.txt", "theirs\n");
+    run_git(&f.repo, &["commit", "-q", "-am", "theirs"]).unwrap();
+    run_git(&f.repo, &["switch", "-q", "-"]).unwrap();
+    f.write("a.txt", "ours\n");
+    run_git(&f.repo, &["commit", "-q", "-am", "ours"]).unwrap();
+    assert!(run_git(&f.repo, &["merge", "-q", "other"]).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        seed_index(&f.repo, &dir.path().join("index")).unwrap(),
+        IndexSeed::Copied
+    );
+    assert_eq!(snapshot_tree(&f.repo), reference_tree(&f.repo));
+    assert!(snapshot_text(&f.repo, "a.txt").contains("<<<<<<<"));
+}
