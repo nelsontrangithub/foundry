@@ -269,6 +269,12 @@ pub(super) fn enforce_idle_limit() {
     drop(retired);
 }
 pub(super) fn key(request: &Request) -> String {
+    // Maps serialize in iteration order when serde_json preserves order, and
+    // equal maps rebuilt for each turn iterate differently. Sorting keeps equal
+    // settings on one key, so a turn reuses its warm process.
+    fn sorted(map: &HashMap<String, String>) -> std::collections::BTreeMap<&String, &String> {
+        map.iter().collect()
+    }
     let settings = &request.settings;
     // Only launch and turn options belong to the warm key. A provider's
     // transcript, draft, and transient turn inputs can be arbitrarily large.
@@ -281,7 +287,7 @@ pub(super) fn key(request: &Request) -> String {
         "fast": settings.fast,
         "service_tier": settings.service_tier,
         "thinking": settings.thinking,
-        "model_settings": settings.model_settings,
+        "model_settings": sorted(&settings.model_settings),
         "plan": settings.plan,
         "operator": settings.operator,
         "orchestrator": settings.orchestrator,
@@ -298,7 +304,7 @@ pub(super) fn key(request: &Request) -> String {
         request.provider_id,
         request.model,
         config,
-        request.settings.environment,
+        sorted(&request.settings.environment),
         request
             .settings
             .bot

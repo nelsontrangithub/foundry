@@ -112,6 +112,7 @@ impl Store {
         let version = self.shared_turn_version(id)?;
         let transcript = self.load(id)?;
         tx.commit().map_err(|e| e.to_string())?;
+        self.shared_keep_indexed_guard(id, version);
         let writer = TurnHistory {
             session: id,
             version,

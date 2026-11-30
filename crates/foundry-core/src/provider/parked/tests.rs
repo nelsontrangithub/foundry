@@ -125,6 +125,37 @@ fn parked_keys_separate_bot_identity_and_private_storage_from_regular_sessions()
 }
 
 #[test]
+fn equal_settings_maps_share_one_warm_key_whatever_their_iteration_order() {
+    // Settings reloaded for each turn build fresh maps, each with its own
+    // hasher seed and insertion order. A key that followed iteration order
+    // would miss the warm process and kill it on every turn.
+    let pairs: Vec<_> = (0..12)
+        .map(|i| (format!("KEY_{i}"), format!("value-{i}")))
+        .collect();
+    let request = |rotation: usize| {
+        let mut settings = Settings::default();
+        for offset in 0..pairs.len() {
+            let (name, value) = &pairs[(offset + rotation) % pairs.len()];
+            settings.environment.insert(name.clone(), value.clone());
+            settings.model_settings.insert(name.clone(), value.clone());
+        }
+        Request {
+            kind: Kind::Claude,
+            binary: PathBuf::from("claude"),
+            cwd: PathBuf::from("/project"),
+            prompt: String::new(),
+            provider_id: Some("saved-thread".into()),
+            model: None,
+            settings,
+        }
+    };
+    let first = key(&request(0));
+    for rotation in 1..24 {
+        assert_eq!(first, key(&request(rotation)));
+    }
+}
+
+#[test]
 fn reuses_only_the_same_conversation_and_launch_configuration() {
     const CHILD: &str = "FOUNDRY_PARKED_REUSE_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
