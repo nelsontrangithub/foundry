@@ -196,26 +196,25 @@ impl Store {
             .query_row("PRAGMA schema_version", [], |row| row.get(0)))
     }
 
-    /// A load and the version read in its snapshot describe the same rows.
-    /// When that version is the compact index's, keep the stored-revision
-    /// guard instead of the load's digest, so the next save writes only its
-    /// tail rather than rereading the whole conversation.
-    pub(in crate::store) fn shared_keep_indexed_guard(&self, id: i64, version: Option<(i64, i64)>) {
-        let Some((schema, revision)) = version else {
-            return;
-        };
-        let indexed = self
-            .shared
-            .incremental
-            .borrow()
-            .get(&id)
-            .is_some_and(|index| index.schema == schema && index.revision == revision);
-        if indexed {
-            self.shared
-                .snapshots
-                .borrow_mut()
-                .insert(id, HistoryRevision::Stored(revision));
+    /// A turn reads its whole history before saving. For an indexed history
+    /// the same snapshot yields the compact index at the stored revision, so
+    /// the turn's first save writes only its tail, even after a relaunch.
+    /// Returns the (schema, revision) the load observed.
+    pub(in crate::store) fn shared_load_turn_history(
+        &self,
+        id: i64,
+    ) -> Result<(Transcript, Option<(i64, i64)>), String> {
+        let tx = sql(self.conn.unchecked_transaction())?;
+        let version = self.shared_turn_version(id)?;
+        let (transcript, index) = self.shared_load_history(id, None, version)?;
+        sql(tx.commit())?;
+        if let Some(index) = index {
+            // The guard and the index it requires are published together.
+            let revision = HistoryRevision::Stored(index.revision);
+            self.shared.incremental.borrow_mut().insert(id, index);
+            self.shared.snapshots.borrow_mut().insert(id, revision);
         }
+        Ok((transcript, version))
     }
 
     pub(in crate::store) fn shared_turn_version(

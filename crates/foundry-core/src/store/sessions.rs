@@ -884,12 +884,12 @@ impl Store {
     fn shared_indexed_query(&self, original: &str) -> Result<Option<String>, String> {
         let query = if let Some(tables) = self.shared_bot_tables(original)? {
             Some(format!(
-                "SELECT block_json,(SELECT count(*) FROM {table} WHERE session_id=?1) FROM {table} WHERE session_id=?1 ORDER BY seq",
+                "SELECT block_json,(SELECT count(*) FROM {table} WHERE session_id=?1),seq FROM {table} WHERE session_id=?1 ORDER BY seq",
                 table = tables.blocks
             ))
         } else if self.shared_ordinary_indexed(original)? {
             Some(
-                "SELECT block_json,(SELECT count(*) FROM ordinary_blocks WHERE session_id=?1)
+                "SELECT block_json,(SELECT count(*) FROM ordinary_blocks WHERE session_id=?1),position
                  FROM ordinary_blocks WHERE session_id=?1 ORDER BY position"
                     .to_owned(),
             )
@@ -926,21 +926,40 @@ impl Store {
     pub(super) fn shared_load_projected(
         &self,
         id: i64,
-        mut turns: Option<&mut HashMap<usize, crate::agent::TurnInfo>>,
+        turns: Option<&mut HashMap<usize, crate::agent::TurnInfo>>,
     ) -> Result<Transcript, String> {
+        Ok(self.shared_load_history(id, turns, None)?.0)
+    }
+
+    /// Given the (schema, revision) read in the caller's snapshot, an indexed
+    /// history also yields its compact index from the blocks it projects. The
+    /// caller publishes that index with its stored-revision guard after commit;
+    /// otherwise the load's digest becomes the guard.
+    fn shared_load_history(
+        &self,
+        id: i64,
+        mut turns: Option<&mut HashMap<usize, crate::agent::TurnInfo>>,
+        version: Option<(i64, i64)>,
+    ) -> Result<(Transcript, Option<incremental::HistoryIndex>), String> {
         self.shared.refreshed_cards.borrow_mut().remove(&id);
         self.shared.card_revisions.borrow_mut().remove(&id);
         let original = self.persisted_session_id(id)?;
         let indexed_query = self.shared_indexed_query(&original)?;
+        let kind = match (version, &indexed_query) {
+            (Some(_), Some(_)) => self.shared_history_index_kind(&original)?,
+            _ => None,
+        };
         let mut rows = Vec::new();
         let mut append = |block: &Value| {
             let projected = blocks::project_block(block)?;
             if let Some(turns) = turns.as_deref_mut() {
                 record_projected_turn(block, &projected, rows.len(), turns);
             }
+            let added = projected.len();
             rows.extend(projected);
-            Ok::<_, String>(())
+            Ok::<_, String>(added)
         };
+        let mut entries = Vec::new();
         let revision = if let Some(query) = indexed_query {
             // Project one source block at a time. Indexed conversations must
             // not retain complete JSON histories alongside their display rows.
@@ -950,6 +969,7 @@ impl Store {
             let mut digest = HistoryRevision::start(0);
             let mut len = 0;
             let mut first = true;
+            let mut offset = 0;
             while let Some(record) = sql(records.next())? {
                 if first {
                     len = sql(record.get::<_, i64>(1))? as usize;
@@ -958,8 +978,42 @@ impl Store {
                 }
                 let raw: String = sql(record.get(0))?;
                 let block: Value = parse::<Value>(&raw)?;
-                HistoryRevision::push(&mut digest, &block);
-                append(&block)?;
+                if kind.is_none() {
+                    HistoryRevision::push(&mut digest, &block);
+                    append(&block)?;
+                    continue;
+                }
+                // The stored revision guards this history, so each block's
+                // digest replaces the whole-history one.
+                let key = sql(record.get::<_, i64>(2))?;
+                if entries
+                    .last()
+                    .is_some_and(|last: &incremental::Entry| last.key >= key)
+                {
+                    // Malformed positions decline the index, as a full save
+                    // does; the plain load keeps its digest guard.
+                    drop(records);
+                    return self.shared_load_history(id, None, None);
+                }
+                let added = append(&block)?;
+                entries.push(incremental::Entry {
+                    key,
+                    offset,
+                    rows: added,
+                    handoff: block["role"] == "handoff",
+                    digest: HistoryRevision::of(std::slice::from_ref(&block)),
+                });
+                offset += added;
+            }
+            if let (Some(kind), Some((schema, revision))) = (kind, version) {
+                let index = incremental::HistoryIndex {
+                    revision,
+                    schema,
+                    kind,
+                    entries,
+                    rows: offset,
+                };
+                return Ok((Transcript { rows }, Some(index)));
             }
             HistoryRevision::finish(digest, len)
         } else {
@@ -970,7 +1024,7 @@ impl Store {
             HistoryRevision::of(&blocks)
         };
         self.shared.snapshots.borrow_mut().insert(id, revision);
-        Ok(Transcript { rows })
+        Ok((Transcript { rows }, None))
     }
     pub(super) fn shared_store_blocks(&self, id: i64, blocks: &[Value]) -> Result<(), String> {
         let original = self.persisted_session_id(id)?;
