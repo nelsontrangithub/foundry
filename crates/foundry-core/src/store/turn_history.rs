@@ -105,14 +105,7 @@ impl Store {
 
     pub fn load_turn_history(&self, id: i64) -> Result<(Transcript, Option<TurnHistory>), String> {
         self.shared_history_schema()?;
-        let tx = self
-            .conn
-            .unchecked_transaction()
-            .map_err(|e| e.to_string())?;
-        let version = self.shared_turn_version(id)?;
-        let transcript = self.load(id)?;
-        tx.commit().map_err(|e| e.to_string())?;
-        self.shared_keep_indexed_guard(id, version);
+        let (transcript, version) = self.shared_load_turn_history(id)?;
         let writer = TurnHistory {
             session: id,
             version,

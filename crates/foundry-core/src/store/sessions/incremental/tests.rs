@@ -334,27 +334,119 @@ fn first_bot_draft_acceptance_preserves_active_history_input_and_receipt() {
     }
 }
 
+/// Runs one save and fails if it read or encoded the rich history prefix.
+fn tail_only<T>(turn: u64, step: &str, save: impl FnOnce() -> T) -> T {
+    HISTORY_READ_BYTES.with(|count| count.set(0));
+    HISTORY_ENCODE_BYTES.with(|count| count.set(0));
+    let saved = save();
+    let read = HISTORY_READ_BYTES.with(|count| count.get());
+    let encoded = HISTORY_ENCODE_BYTES.with(|count| count.get());
+    assert!(
+        read < 16_000,
+        "turn {turn} {step}: history was reread: {read} bytes"
+    );
+    assert!(
+        encoded < 16_000,
+        "turn {turn} {step}: history was rewritten: {encoded} bytes"
+    );
+    saved
+}
+
+#[test]
+fn a_reopened_store_saves_its_first_turn_incrementally_and_still_rejects_external_edits() {
+    // A relaunch starts with no compact index in memory. The turn's history
+    // load reads every block anyway, so the first send after a relaunch must
+    // not rewrite the whole conversation to rebuild it.
+    for bot in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.db");
+        let (store, id, original, _) = fixture_at(&path, bot);
+        drop(store);
+        let mut store = Store::open_space(&path).unwrap();
+        let (mut transcript, writer) = store.load_turn_history(id).unwrap();
+        let mut writer = writer.unwrap();
+        let start = transcript.begin("user");
+        transcript.append("Prompt");
+        assert!(tail_only(0, "prompt", || {
+            store
+                .write_turn_rows(
+                    id,
+                    start,
+                    &transcript.rows[start..],
+                    None,
+                    Some(&mut writer),
+                )
+                .unwrap()
+        }));
+        let started = crate::agent::TurnInfo {
+            provider: "codex".into(),
+            model_id: Some("model".into()),
+            provider_turn_id: Some("turn-0".into()),
+            ..Default::default()
+        };
+        assert!(tail_only(0, "receipt", || {
+            store
+                .save_turn_info(id, start + 1, started, Some(&mut writer))
+                .unwrap()
+        }));
+        let stored = store.shared_blocks(id).unwrap();
+        assert_eq!(blocks::project(&stored).unwrap(), transcript.rows);
+        assert_eq!(stored[1], rich_source()[1]);
+        let prompt = stored.iter().rev().find(|b| b["role"] == "user").unwrap();
+        assert_eq!(prompt["providerTurnId"], json!("turn-0"));
+
+        // An index built by a load is still fenced by the stored revision.
+        // Another writer's hidden-field edit merges; a visible edit rejects
+        // the stale turn without changing the stored history.
+        let table = if bot { "bot_blocks" } else { "ordinary_blocks" };
+        let position = if bot { "seq" } else { "position" };
+        let external = Connection::open(&path).unwrap();
+        let edit = |path: &str, value: &str| {
+            external
+                .execute(
+                    &format!(
+                        "UPDATE {table} SET block_json=json_set(block_json,'{path}',?2)
+                         WHERE session_id=?1 AND {position}=(SELECT min({position}) FROM {table} WHERE session_id=?1)"
+                    ),
+                    params![&original, value],
+                )
+                .unwrap();
+        };
+        for visible in [false, true] {
+            let (mut transcript, writer) = store.load_turn_history(id).unwrap();
+            let mut writer = writer.unwrap();
+            if visible {
+                edit("$.text", "Edited elsewhere");
+            } else {
+                edit("$.unknown.external", "kept");
+            }
+            let edited = store.shared_blocks(id).unwrap();
+            let from = transcript.begin("user");
+            transcript.append("Later prompt");
+            let saved =
+                store.write_turn_rows(id, from, &transcript.rows[from..], None, Some(&mut writer));
+            let stored = store.shared_blocks(id).unwrap();
+            if visible {
+                assert!(
+                    !matches!(saved, Ok(true)),
+                    "a stale turn saved over a visible edit"
+                );
+                assert_eq!(stored, edited);
+            } else {
+                assert!(saved.unwrap());
+                assert_eq!(stored[0]["unknown"]["external"], json!("kept"));
+                assert_eq!(&stored[..edited.len()], &edited[..]);
+                assert_eq!(blocks::project(&stored).unwrap(), transcript.rows);
+            }
+        }
+    }
+}
+
 #[test]
 fn turn_saves_stay_incremental_across_history_loads_and_receipts() {
     // Each send loads the turn's history, saves its prompt and its receipt,
     // streams the answer, then saves the final receipt. Any of these reading
     // or rewriting the whole conversation held the composer on long chats.
-    fn tail_only<T>(turn: u64, step: &str, save: impl FnOnce() -> T) -> T {
-        HISTORY_READ_BYTES.with(|count| count.set(0));
-        HISTORY_ENCODE_BYTES.with(|count| count.set(0));
-        let saved = save();
-        let read = HISTORY_READ_BYTES.with(|count| count.get());
-        let encoded = HISTORY_ENCODE_BYTES.with(|count| count.get());
-        assert!(
-            read < 16_000,
-            "turn {turn} {step}: history was reread: {read} bytes"
-        );
-        assert!(
-            encoded < 16_000,
-            "turn {turn} {step}: history was rewritten: {encoded} bytes"
-        );
-        saved
-    }
     // Each store generates its own block IDs and send times.
     let comparable = |blocks: Vec<Value>| {
         blocks
@@ -793,6 +885,13 @@ fn malformed_duplicate_positions_decline_incremental_indexing() {
     let error = store.shared_build_history_index(id, &blocks).unwrap_err();
     assert!(error.contains("positions are not unique"));
     assert_eq!(store.shared_blocks(id).unwrap(), blocks);
+    // A turn's load declines the index too and keeps its digest guard.
+    let (transcript, _) = store.load_turn_history(id).unwrap();
+    assert_eq!(transcript.rows, blocks::project(&blocks).unwrap());
+    assert!(matches!(
+        store.shared.snapshots.borrow().get(&id),
+        Some(HistoryRevision::Digest { .. })
+    ));
 }
 #[test]
 fn unrelated_schema_change_revalidates_each_transcript_without_reload() {
