@@ -207,12 +207,15 @@ impl Inbox {
             "github" => {
                 "Install GitHub CLI, then run “gh auth login” in a terminal. Check again when signed in."
             }
-            "jira" => "Connect your Jira Cloud site with your Atlassian email and an API token.",
+            "jira" => {
+                "Install Atlassian's twg CLI, then run “twg login” in a terminal. Check again when signed in."
+            }
             "gitlab" => {
                 "Connect GitLab.com or your GitLab instance with a personal access token with API access."
             }
             _ => "Unsupported connector.",
         };
+        let cli = foundry_core::inbox::cli_sign_in(&provider);
         div()
             .absolute()
             .inset_0()
@@ -248,7 +251,7 @@ impl Inbox {
                             ),
                     )
                     .child(page::body().child(hint))
-                    .when(provider != "github", |d| {
+                    .when(cli.is_none(), |d| {
                         d.child(
                             page::field_frame()
                                 .border_1()
@@ -256,15 +259,7 @@ impl Inbox {
                                 .child(self.connect.url.clone()),
                         )
                     })
-                    .when(provider == "jira", |d| {
-                        d.child(
-                            page::field_frame()
-                                .border_1()
-                                .border_color(page::divider())
-                                .child(self.connect.email.clone()),
-                        )
-                    })
-                    .when(provider != "github", |d| {
+                    .when(cli.is_none(), |d| {
                         d.child(
                             page::field_frame()
                                 .border_1()
@@ -279,7 +274,7 @@ impl Inbox {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.))
-                            .when(connected && provider != "github", |d| {
+                            .when(connected && cli.is_none(), |d| {
                                 d.child(
                                     page::secondary(
                                         "inbox-disconnect",
@@ -291,10 +286,10 @@ impl Inbox {
                                     .on_click(cx.listener(|this, _, _, cx| this.connect(true, cx))),
                                 )
                             })
-                            .when(provider == "github", |d| {
+                            .when_some(cli, |d, cli| {
                                 d.child(
-                                    action("inbox-gh-guide", "Installation guide").on_click(
-                                        |_, _, cx| cx.open_url("https://cli.github.com/"),
+                                    action("inbox-cli-guide", "Installation guide").on_click(
+                                        move |_, _, cx| cx.open_url(cli.install_url),
                                     ),
                                 )
                             })
@@ -302,7 +297,7 @@ impl Inbox {
                             .child({
                                 let label = if self.connect.connecting {
                                     "Connecting…"
-                                } else if provider == "github" {
+                                } else if cli.is_some() {
                                     "Check again"
                                 } else {
                                     "Connect"

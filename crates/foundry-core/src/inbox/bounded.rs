@@ -44,7 +44,9 @@ fn drain(mut reader: impl Read, stderr: bool, tx: mpsc::SyncSender<Chunk>) {
         }
     }
 }
-pub(super) fn output(command: &mut Command) -> Result<Output, String> {
+/// Runs `command` within the shared deadline and output cap. `label` names the
+/// tool in errors, such as "GitHub CLI".
+pub(super) fn output(command: &mut Command, label: &str) -> Result<Output, String> {
     crate::process::isolate(command);
     command
         .stdin(Stdio::null())
@@ -55,11 +57,11 @@ pub(super) fn output(command: &mut Command) -> Result<Output, String> {
     let stdout = child
         .stdout
         .take()
-        .ok_or("GitHub CLI stdout is unavailable")?;
+        .ok_or_else(|| format!("{label} stdout is unavailable"))?;
     let stderr = child
         .stderr
         .take()
-        .ok_or("GitHub CLI stderr is unavailable")?;
+        .ok_or_else(|| format!("{label} stderr is unavailable"))?;
     std::thread::spawn({
         let tx = tx.clone();
         move || drain(stdout, false, tx)
@@ -71,12 +73,12 @@ pub(super) fn output(command: &mut Command) -> Result<Output, String> {
     let mut ended = 0;
     let result = loop {
         if started.elapsed() >= TIMEOUT {
-            break Err("GitHub CLI lookup timed out after 20 seconds".into());
+            break Err(format!("{label} lookup timed out after 20 seconds"));
         }
         match rx.recv_timeout(Duration::from_millis(20)) {
             Ok(Chunk::Data(stderr, bytes)) => {
                 if out.len() + err.len() + bytes.len() > MAX_BYTES {
-                    break Err("GitHub CLI output exceeds the 4 MiB limit".into());
+                    break Err(format!("{label} output exceeds the 4 MiB limit"));
                 }
                 if stderr {
                     err.extend(bytes);
@@ -87,7 +89,7 @@ pub(super) fn output(command: &mut Command) -> Result<Output, String> {
             Ok(Chunk::End) => ended += 1,
             Ok(Chunk::Error(error)) => break Err(error),
             Err(mpsc::RecvTimeoutError::Disconnected) if ended < 2 => {
-                break Err("GitHub CLI output closed unexpectedly".into())
+                break Err(format!("{label} output closed unexpectedly"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 std::thread::sleep(Duration::from_millis(20))
@@ -133,7 +135,10 @@ mod tests {
                 "-c",
                 &format!("while :; do printf '%020000d'{redirect} 0; done"),
             ]);
-            assert!(output(&mut command).unwrap_err().contains("4 MiB"));
+            assert_eq!(
+                output(&mut command, "Test CLI").unwrap_err(),
+                "Test CLI output exceeds the 4 MiB limit"
+            );
         }
     }
 }

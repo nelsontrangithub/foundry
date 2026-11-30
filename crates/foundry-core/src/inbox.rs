@@ -279,6 +279,46 @@ pub struct Status {
     pub site: String,
     pub email: String,
 }
+/// A connector that signs in through its own CLI, so Foundry stores no
+/// credentials for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CliSignIn {
+    pub program: &'static str,
+    pub install_url: &'static str,
+    /// Shown when the CLI is present but not signed in.
+    pub not_connected: &'static str,
+}
+pub fn cli_sign_in(provider: &str) -> Option<CliSignIn> {
+    match provider {
+        "github" => Some(CliSignIn {
+            program: "gh",
+            install_url: "https://cli.github.com/",
+            not_connected:
+                "GitHub is not connected. Run “gh auth login” in a terminal, then check again.",
+        }),
+        "jira" => Some(CliSignIn {
+            program: "twg",
+            install_url: "https://developer.atlassian.com/cloud/twg-cli/",
+            not_connected: "Jira is not connected. Run “twg login” in a terminal, then check again.",
+        }),
+        _ => None,
+    }
+}
+/// The connection row for a CLI connector: whether its CLI was found, whether
+/// it is signed in, and the signed-in site. `None` for other connectors and
+/// for connected CLIs without a site, which keep the generic description.
+pub fn cli_status_label(provider: &str, status: &Status) -> Option<String> {
+    let cli = cli_sign_in(provider)?;
+    let program = cli.program;
+    if !status.installed {
+        return Some(format!("{program} is not installed"));
+    }
+    if !status.authenticated {
+        return Some(format!("{program} found · not signed in"));
+    }
+    let site = status.site.trim_start_matches("https://");
+    (!site.is_empty()).then(|| format!("{program} found · signed in · {site}"))
+}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OptionRow {
     pub id: String,
@@ -587,7 +627,7 @@ fn convert<T: Serialize, U: DeserializeOwned>(value: T) -> Result<U, String> {
 impl Service {
     pub(crate) fn status(&self, provider: &str) -> Result<Status, String> {
         match provider {
-            "jira" => convert(jira::jira_status(self.data_dir.clone())?),
+            "jira" => convert(jira::jira_status()?),
             "gitlab" => convert(gitlab::gitlab_status(self.data_dir.clone())?),
             "github" => {
                 let installed = crate::scm::resolve_gui_binary("gh").is_some();
@@ -608,20 +648,10 @@ impl Service {
             _ => Err("Unsupported connector".into()),
         }
     }
-    pub fn connect(
-        &self,
-        provider: &str,
-        url: String,
-        email: String,
-        token: String,
-    ) -> Result<Status, String> {
+    pub fn connect(&self, provider: &str, url: String, token: String) -> Result<Status, String> {
         match provider {
-            "jira" => convert(jira::jira_set_config(
-                self.data_dir.clone(),
-                url,
-                email,
-                token,
-            )?),
+            // twg owns Jira sign-in; connecting only checks it again.
+            "jira" => self.status("jira"),
             "gitlab" => convert(gitlab::gitlab_set_config(
                 self.data_dir.clone(),
                 url,
@@ -909,7 +939,7 @@ fn run_command(
         .env("GH_PAGER", "cat")
         .env("GIT_PAGER", "cat");
     crate::shell_env::apply_gui_env(&mut command);
-    let output = bounded::output(&mut command)?;
+    let output = bounded::output(&mut command, if program == "gh" { "GitHub CLI" } else { program })?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();

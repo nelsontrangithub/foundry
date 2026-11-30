@@ -171,7 +171,7 @@ impl Section {
             Section::Connectors => "connectors plugins enable disable built in features",
             Section::Github => "gh cli connect pull request sign in",
             Section::Gitlab => "token self-managed merge request connect",
-            Section::Jira => "atlassian cloud api token issues projects jql",
+            Section::Jira => "atlassian cloud twg cli sign in issues projects jql",
             Section::Notes => {
                 "notebook markdown scratchpad meeting recording audio transcript summary prompt ai model effort reasoning"
             }
@@ -487,7 +487,7 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         "jira",
         Section::Jira,
         "Jira",
-        "atlassian cloud site email api token issues projects connect",
+        "atlassian cloud twg cli login issues projects connect",
     ),
     (
         "meeting-provider",

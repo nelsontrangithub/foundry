@@ -260,7 +260,9 @@ impl SettingsView {
         let hint = match connector {
             crate::workspace::Connector::Github => "Run “gh auth login” in a terminal to sign in.",
             crate::workspace::Connector::Gitlab => "Use a personal access token with API access.",
-            crate::workspace::Connector::Jira => "Use your site URL, email, and API token.",
+            crate::workspace::Connector::Jira => {
+                "Install Atlassian's twg CLI, then run “twg login” in a terminal to sign in."
+            }
         };
         let enabled = self.ctx.inbox_connectors.enabled(id);
         let (connected, connection_label) = self
@@ -274,25 +276,30 @@ impl SettingsView {
             .text_color(content(if connected { 0.7 } else { 0.5 }))
             .child(connection_label)
             .into_any_element();
-        let controls = if id == "github" {
+        let controls = if let Some(cli) = foundry_core::inbox::cli_sign_in(id) {
             vec![
                 status,
                 secondary_button(
-                    "github-installation-guide",
+                    SharedString::from(format!("{id}-installation-guide")),
                     "Installation guide",
                     false,
                     false,
                 )
                 .child("Installation guide")
                 .when(connected, |button| button.hidden())
-                .on_click(|_, _, cx| cx.open_url("https://cli.github.com/"))
+                .on_click(move |_, _, cx| cx.open_url(cli.install_url))
                 .into_any_element(),
-                secondary_button("github-check-again", "Check again", false, false)
-                    .child("Check again")
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        cx.emit(SettingsEvent::ManageInboxProvider("github".into()))
-                    }))
-                    .into_any_element(),
+                secondary_button(
+                    SharedString::from(format!("{id}-check-again")),
+                    "Check again",
+                    false,
+                    false,
+                )
+                .child("Check again")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(SettingsEvent::ManageInboxProvider(id.into()))
+                }))
+                .into_any_element(),
             ]
         } else {
             vec![

@@ -55,7 +55,6 @@ struct PostedComment {
 struct ConnectForm {
     provider: Option<String>,
     url: Entity<Input>,
-    email: Entity<Input>,
     token: Entity<Input>,
     connecting: bool,
     error: Option<String>,
@@ -64,7 +63,6 @@ struct ConnectForm {
 impl ConnectForm {
     fn new(placeholder: gpui::Hsla, cx: &mut App) -> Self {
         let url = cx.new(|cx| Input::field("Instance URL", "https://", placeholder, cx));
-        let email = cx.new(|cx| Input::field("Email", "you@example.com", placeholder, cx));
         let token = cx.new(|cx| {
             let mut input = Input::field("API token", "Personal access token", placeholder, cx);
             input.set_secret();
@@ -73,7 +71,6 @@ impl ConnectForm {
         Self {
             provider: None,
             url,
-            email,
             token,
             connecting: false,
             error: None,
@@ -630,6 +627,11 @@ impl Inbox {
                         .get(provider)
                         .cloned()
                         .unwrap_or_else(|| match status {
+                            Some(status) if let Some(label) =
+                                foundry_core::inbox::cli_status_label(provider, status) =>
+                            {
+                                label
+                            }
                             Some(status) if !status.connected => "Not connected".into(),
                             Some(status) if !status.site.is_empty() => status.site.clone(),
                             Some(status) if !status.url.is_empty() => status.url.clone(),
@@ -1542,9 +1544,6 @@ impl Inbox {
             .url
             .update(cx, |input, cx| input.set_text(url, cx));
         self.connect
-            .email
-            .update(cx, |input, cx| input.set_text(status.email, cx));
-        self.connect
             .token
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.connect.provider = Some(provider);
@@ -1566,13 +1565,13 @@ impl Inbox {
             return;
         };
         let url = self.connect.url.read(cx).content.to_string();
-        let email = self.connect.email.read(cx).content.to_string();
         let token = if disconnect {
             String::new()
         } else {
             self.connect.token.read(cx).content.to_string()
         };
-        if provider != "github" && !disconnect && token.trim().is_empty() {
+        let cli = foundry_core::inbox::cli_sign_in(&provider);
+        if cli.is_none() && !disconnect && token.trim().is_empty() {
             self.connect.error = Some("Enter an API token".into());
             cx.notify();
             return;
@@ -1592,7 +1591,7 @@ impl Inbox {
         let feed = self.feed.clone();
         let task = cx
             .background_executor()
-            .spawn(async move { service.connect(&source, url, email, token) });
+            .spawn(async move { service.connect(&source, url, token) });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             feed.update(cx, |feed, cx| {
@@ -1614,7 +1613,7 @@ impl Inbox {
                                 this.change_source(provider, cx);
                             }
                         } else {
-                            this.connect.error = Some("GitHub is not connected. Run “gh auth login” in a terminal, then check again.".into());
+                            this.connect.error = Some(cli.map_or("Not connected.", |cli| cli.not_connected).into());
                         }
                     }
                     Err(error) => this.connect.error = Some(error),
