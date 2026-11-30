@@ -757,12 +757,17 @@ impl Store {
         &self,
         id: i64,
         turns: &HashMap<usize, crate::agent::TurnInfo>,
-        writer: Option<&mut TurnHistory>,
+        mut writer: Option<&mut TurnHistory>,
     ) -> Result<bool, String> {
         if turns.is_empty() {
             return Ok(true);
         }
         self.shared_writable()?;
+        // Receipts belong to the newest turns. When the compact index proves
+        // the stored history, rewrite only the blocks from the earliest one.
+        if self.shared_save_turns_incremental(id, turns, writer.as_deref_mut())? {
+            return Ok(true);
+        }
         let tx = sql(rusqlite::Transaction::new_unchecked(
             &self.conn,
             rusqlite::TransactionBehavior::Immediate,
@@ -775,90 +780,18 @@ impl Store {
         } else {
             self.shared_validate_history_or_fast_forward(id, &blocks)?;
         }
-        let (session_provider, session_model): (String, String) = sql(self.conn.query_row(
-            "SELECT harness,model FROM sessions WHERE id=?1",
-            [self.persisted_session_id(id)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        ))?;
-        let mut offset = 0;
-        let mut changed = false;
-        for block in &mut blocks {
-            let rows = blocks::project(std::slice::from_ref(block))?;
-            let turn = rows
-                .iter()
-                .rposition(Row::is_prompt)
-                .map(|prompt| offset + prompt + 1);
-            offset += rows.len();
-            let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
-                continue;
-            };
-            let mut fields = Vec::new();
-            if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some()) {
-                let mut model = json!({"harness":info.provider});
-                if !info.model.is_empty() {
-                    model["name"] = json!(info.model);
-                }
-                if let Some(id) = &info.model_id {
-                    model["id"] = json!(if info.provider == session_provider
-                        && crate::session::native_model(&session_model, &session_provider).as_ref()
-                            == Some(id)
-                    {
-                        session_model.clone()
-                    } else if id.starts_with(&format!("{}:", info.provider)) {
-                        id.clone()
-                    } else {
-                        format!("{}:{id}", info.provider)
-                    });
-                }
-                fields.push(("turnModel", model));
-            }
-            if info.has_duration() {
-                fields.push(("durationMs", json!(info.duration_ms)));
-            }
-            if let Some(id) = &info.provider_turn_id {
-                fields.push(("providerTurnId", json!(id)));
-            }
-            if let Some(at) = info.started_at {
-                // A native root prompt is written with its send time before
-                // its turn receipt arrives; the saved block calls it startedAt.
-                if block["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("gpui-"))
-                    && block["startedAt"].is_null()
-                {
-                    block["startedAt"] = json!(at);
-                    if block["sentAt"].as_u64() == Some(at) {
-                        block.as_object_mut().unwrap().remove("sentAt");
-                    }
-                    changed = true;
-                }
-            }
-            if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
-                fields.push(("turnMetrics", json!({"inputTokens":metrics.input_tokens,
-                    "outputTokens":metrics.output_tokens,"cacheReadTokens":metrics.cache_read_tokens,
-                    "cacheWriteTokens":metrics.cache_write_tokens,"cacheHitPercent":metrics.cache_hit_percent})));
-            }
-            for (key, value) in fields {
-                if block[key].is_null() {
-                    block[key] = value;
-                    changed = true;
-                } else if key == "turnModel" {
-                    if let (Some(saved), Some(incoming)) =
-                        (block[key].as_object_mut(), value.as_object())
-                    {
-                        for (name, value) in incoming {
-                            if !saved.contains_key(name) {
-                                saved.insert(name.clone(), value.clone());
-                                changed = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if changed {
+        let (session_provider, session_model) = self.shared_session_model(id)?;
+        let changed =
+            apply_turn_receipts(&mut blocks, 0, turns, &session_provider, &session_model)?;
+        // Rebuild the compact index from the blocks this transaction stores so
+        // the next prompt or streamed save stays incremental. Every send saves
+        // a receipt; dropping the index made the following save reread history.
+        let index = if changed {
             self.shared_store_blocks(id, &blocks)?;
-        }
+            self.shared_build_history_index(id, &blocks)?
+        } else {
+            None
+        };
         let writer_state = if writer.is_some() && changed {
             Some((
                 self.shared_turn_version(id)?,
@@ -872,12 +805,28 @@ impl Store {
             writer.committed(version, 0, rows);
         }
         if changed {
-            self.shared
-                .snapshots
-                .borrow_mut()
-                .insert(id, HistoryRevision::of(&blocks));
+            let shared = &self.shared;
+            let mut indices = shared.incremental.borrow_mut();
+            let revision = if let Some(index) = index {
+                let revision = HistoryRevision::Stored(index.revision);
+                indices.insert(id, index);
+                revision
+            } else {
+                indices.remove(&id);
+                HistoryRevision::of(&blocks)
+            };
+            shared.snapshots.borrow_mut().insert(id, revision);
+            shared.card_revisions.borrow_mut().remove(&id);
         }
         Ok(true)
+    }
+
+    pub(super) fn shared_session_model(&self, id: i64) -> Result<(String, String), String> {
+        sql(self.conn.query_row(
+            "SELECT harness,model FROM sessions WHERE id=?1",
+            [self.persisted_session_id(id)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        ))
     }
 
     fn shared_writer_matches(
@@ -1690,4 +1639,92 @@ impl Store {
             result
         }
     }
+}
+
+/// Merges turn receipts into the blocks that own each turn's prompt. Rows
+/// before `blocks` start at `first_row`; existing values are never replaced.
+pub(super) fn apply_turn_receipts(
+    blocks: &mut [Value],
+    first_row: usize,
+    turns: &HashMap<usize, crate::agent::TurnInfo>,
+    session_provider: &str,
+    session_model: &str,
+) -> Result<bool, String> {
+    let mut offset = first_row;
+    let mut changed = false;
+    for block in blocks {
+        let rows = blocks::project(std::slice::from_ref(block))?;
+        let turn = rows
+            .iter()
+            .rposition(Row::is_prompt)
+            .map(|prompt| offset + prompt + 1);
+        offset += rows.len();
+        let Some(info) = turn.and_then(|turn| turns.get(&turn)) else {
+            continue;
+        };
+        let mut fields = Vec::new();
+        if !info.provider.is_empty() && (!info.model.is_empty() || info.model_id.is_some()) {
+            let mut model = json!({"harness":info.provider});
+            if !info.model.is_empty() {
+                model["name"] = json!(info.model);
+            }
+            if let Some(id) = &info.model_id {
+                model["id"] = json!(if info.provider == session_provider
+                    && crate::session::native_model(session_model, session_provider).as_ref()
+                        == Some(id)
+                {
+                    session_model.to_owned()
+                } else if id.starts_with(&format!("{}:", info.provider)) {
+                    id.clone()
+                } else {
+                    format!("{}:{id}", info.provider)
+                });
+            }
+            fields.push(("turnModel", model));
+        }
+        if info.has_duration() {
+            fields.push(("durationMs", json!(info.duration_ms)));
+        }
+        if let Some(id) = &info.provider_turn_id {
+            fields.push(("providerTurnId", json!(id)));
+        }
+        if let Some(at) = info.started_at {
+            // A native root prompt is written with its send time before
+            // its turn receipt arrives; the saved block calls it startedAt.
+            if block["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("gpui-"))
+                && block["startedAt"].is_null()
+            {
+                block["startedAt"] = json!(at);
+                if block["sentAt"].as_u64() == Some(at) {
+                    block.as_object_mut().unwrap().remove("sentAt");
+                }
+                changed = true;
+            }
+        }
+        if let Some(metrics) = info.metrics.filter(|metrics| metrics.reported()) {
+            fields.push(("turnMetrics", json!({"inputTokens":metrics.input_tokens,
+                "outputTokens":metrics.output_tokens,"cacheReadTokens":metrics.cache_read_tokens,
+                "cacheWriteTokens":metrics.cache_write_tokens,"cacheHitPercent":metrics.cache_hit_percent})));
+        }
+        for (key, value) in fields {
+            if block[key].is_null() {
+                block[key] = value;
+                changed = true;
+            } else if key == "turnModel" {
+                if let (Some(saved), Some(incoming)) =
+                    (block[key].as_object_mut(), value.as_object())
+                {
+                    for (name, value) in incoming {
+                        if !saved.contains_key(name) {
+                            saved.insert(name.clone(), value.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(changed)
 }

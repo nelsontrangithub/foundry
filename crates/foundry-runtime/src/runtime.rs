@@ -11,6 +11,8 @@ use std::sync::{
 use std::time::Duration;
 pub mod card_persistence;
 #[cfg(test)]
+mod checkpoint_order_tests;
+#[cfg(test)]
 mod compaction_tests;
 #[cfg(test)]
 mod follow_up_tests;

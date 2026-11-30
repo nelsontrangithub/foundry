@@ -196,6 +196,28 @@ impl Store {
             .query_row("PRAGMA schema_version", [], |row| row.get(0)))
     }
 
+    /// A load and the version read in its snapshot describe the same rows.
+    /// When that version is the compact index's, keep the stored-revision
+    /// guard instead of the load's digest, so the next save writes only its
+    /// tail rather than rereading the whole conversation.
+    pub(in crate::store) fn shared_keep_indexed_guard(&self, id: i64, version: Option<(i64, i64)>) {
+        let Some((schema, revision)) = version else {
+            return;
+        };
+        let indexed = self
+            .shared
+            .incremental
+            .borrow()
+            .get(&id)
+            .is_some_and(|index| index.schema == schema && index.revision == revision);
+        if indexed {
+            self.shared
+                .snapshots
+                .borrow_mut()
+                .insert(id, HistoryRevision::Stored(revision));
+        }
+    }
+
     pub(in crate::store) fn shared_turn_version(
         &self,
         id: i64,
@@ -581,6 +603,129 @@ impl Store {
         index.entries.truncate(from);
         index.entries.extend(entries);
         index.rows = row_offset;
+        index.revision = revision;
+        self.shared
+            .snapshots
+            .borrow_mut()
+            .insert(id, HistoryRevision::Stored(revision));
+        Ok(true)
+    }
+
+    /// Save turn receipts through the compact index. Only blocks from the one
+    /// holding the earliest receipt's prompt are read, merged and rewritten.
+    /// False means the index cannot prove the stored history; the caller then
+    /// takes the full guarded path, which also decides any conflict.
+    pub(super) fn shared_save_turns_incremental(
+        &self,
+        id: i64,
+        turns: &HashMap<usize, crate::agent::TurnInfo>,
+        writer: Option<&mut TurnHistory>,
+    ) -> Result<bool, String> {
+        let indices = self.shared.incremental.borrow();
+        let Some(index) = indices.get(&id) else {
+            return Ok(false);
+        };
+        if self.shared.snapshots.borrow().get(&id) != Some(&HistoryRevision::Stored(index.revision))
+        {
+            return Ok(false);
+        }
+        if writer
+            .as_ref()
+            .is_some_and(|writer| writer.version != Some((index.schema, index.revision)))
+        {
+            return Ok(false);
+        }
+        // A receipt belongs to the block holding row `turn - 1`, its prompt.
+        let Some(prompt) = turns.keys().min().and_then(|turn| turn.checked_sub(1)) else {
+            return Ok(false);
+        };
+        let Some(from) = index
+            .entries
+            .iter()
+            .position(|entry| entry.offset <= prompt && prompt < entry.offset + entry.rows)
+        else {
+            return Ok(false);
+        };
+        let tx = sql(rusqlite::Transaction::new_unchecked(
+            &self.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        ))?;
+        let original = self.persisted_session_id(id)?;
+        if self.shared_schema_version()? != index.schema
+            || self.history_revision(&original)? != index.revision
+        {
+            return Ok(false);
+        }
+        let first = &index.entries[from];
+        let table = self.shared_history_table(index.kind, &original)?;
+        let mut query = sql(self.conn.prepare(&format!(
+            "SELECT block_json FROM {table} WHERE session_id=?1 AND {}>=?2 ORDER BY {}",
+            index.kind.position(),
+            index.kind.position()
+        )))?;
+        let previous =
+            sql(query.query_map(params![original, first.key], |row| row.get::<_, String>(0)))?
+                .map(|raw| parse::<Value>(&sql(raw)?))
+                .collect::<Result<Vec<Value>, String>>()?;
+        drop(query);
+        if previous.len() != index.entries.len() - from {
+            return Ok(false);
+        }
+        let (session_provider, session_model) = self.shared_session_model(id)?;
+        let mut next = previous.clone();
+        if !super::apply_turn_receipts(
+            &mut next,
+            first.offset,
+            turns,
+            &session_provider,
+            &session_model,
+        )? {
+            sql(tx.commit())?;
+            return Ok(true);
+        }
+        let mut entries = Vec::with_capacity(next.len());
+        let mut writer_rows = Vec::new();
+        let mut row_offset = first.offset;
+        for (local, block) in next.iter().enumerate() {
+            let saved = &index.entries[from + local];
+            let changed = previous[local] != *block;
+            if changed {
+                self.shared_write_indexed_block(
+                    &original, index.kind, &table, saved.key, block, true,
+                )?;
+            }
+            let projected = blocks::project(std::slice::from_ref(block))?;
+            if writer.is_some() {
+                writer_rows.extend(TurnHistory::fingerprints(&projected));
+            }
+            entries.push(Entry {
+                key: saved.key,
+                offset: row_offset,
+                rows: projected.len(),
+                handoff: saved.handoff,
+                digest: if changed {
+                    HistoryRevision::of(std::slice::from_ref(block))
+                } else {
+                    saved.digest
+                },
+            });
+            row_offset += projected.len();
+        }
+        if row_offset != index.rows {
+            // Receipts never change projected rows; anything else is not ours.
+            return Ok(false);
+        }
+        self.shared_update_indexed_flags(id, &original, index.kind, &table)?;
+        let revision = self.history_revision(&original)?;
+        sql(tx.commit())?;
+        if let Some(writer) = writer {
+            writer.committed(Some((index.schema, revision)), first.offset, writer_rows);
+        }
+        drop(indices);
+        let mut indices = self.shared.incremental.borrow_mut();
+        let index = indices.get_mut(&id).unwrap();
+        index.entries.truncate(from);
+        index.entries.extend(entries);
         index.revision = revision;
         self.shared
             .snapshots

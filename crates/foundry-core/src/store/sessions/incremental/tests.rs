@@ -335,6 +335,140 @@ fn first_bot_draft_acceptance_preserves_active_history_input_and_receipt() {
 }
 
 #[test]
+fn turn_saves_stay_incremental_across_history_loads_and_receipts() {
+    // Each send loads the turn's history, saves its prompt and its receipt,
+    // streams the answer, then saves the final receipt. Any of these reading
+    // or rewriting the whole conversation held the composer on long chats.
+    fn tail_only<T>(turn: u64, step: &str, save: impl FnOnce() -> T) -> T {
+        HISTORY_READ_BYTES.with(|count| count.set(0));
+        HISTORY_ENCODE_BYTES.with(|count| count.set(0));
+        let saved = save();
+        let read = HISTORY_READ_BYTES.with(|count| count.get());
+        let encoded = HISTORY_ENCODE_BYTES.with(|count| count.get());
+        assert!(
+            read < 16_000,
+            "turn {turn} {step}: history was reread: {read} bytes"
+        );
+        assert!(
+            encoded < 16_000,
+            "turn {turn} {step}: history was rewritten: {encoded} bytes"
+        );
+        saved
+    }
+    // Each store generates its own block IDs and send times.
+    let comparable = |blocks: Vec<Value>| {
+        blocks
+            .into_iter()
+            .map(|mut block| {
+                let fields = block.as_object_mut().unwrap();
+                fields.remove("id");
+                fields.remove("sentAt");
+                block
+            })
+            .collect::<Vec<_>>()
+    };
+    for bot in [false, true] {
+        let (mut store, id, _, _) = fixture(bot);
+        // The same turns through the full guarded path are the reference.
+        let (mut reference, reference_id, _, _) = fixture(bot);
+        for turn in 0..3u64 {
+            let mut transcripts = Vec::new();
+            for (store, id, fast) in [
+                (&mut store, id, true),
+                (&mut reference, reference_id, false),
+            ] {
+                let (mut transcript, writer) = store.load_turn_history(id).unwrap();
+                let mut writer = writer.unwrap();
+                let full = |store: &Store| {
+                    if !fast {
+                        store.shared.incremental.borrow_mut().remove(&id);
+                    }
+                };
+                let start = transcript.begin("user");
+                transcript.append(&format!("Prompt {turn}"));
+                let mut prompt = || {
+                    store
+                        .write_turn_rows(
+                            id,
+                            start,
+                            &transcript.rows[start..],
+                            None,
+                            Some(&mut writer),
+                        )
+                        .unwrap()
+                };
+                assert!(if fast {
+                    tail_only(turn, "prompt", prompt)
+                } else {
+                    prompt()
+                });
+                let started = crate::agent::TurnInfo {
+                    provider: "codex".into(),
+                    model_id: Some("model".into()),
+                    started_at: Some(1_000 + turn),
+                    provider_turn_id: Some(format!("turn-{turn}")),
+                    ..Default::default()
+                };
+                full(store);
+                let receipt = || {
+                    store
+                        .save_turn_info(id, start + 1, started, Some(&mut writer))
+                        .unwrap()
+                };
+                assert!(if fast {
+                    tail_only(turn, "receipt", receipt)
+                } else {
+                    receipt()
+                });
+                let at = transcript.begin("assistant");
+                transcript.append("Answer");
+                let mut answer = || {
+                    store
+                        .write_turn_rows(id, at, &transcript.rows[at..], None, Some(&mut writer))
+                        .unwrap()
+                };
+                assert!(if fast {
+                    tail_only(turn, "answer", answer)
+                } else {
+                    answer()
+                });
+                let finished = crate::agent::TurnInfo {
+                    provider: "codex".into(),
+                    model: "Model".into(),
+                    duration_ms: 1_500,
+                    duration_known: true,
+                    ..Default::default()
+                };
+                full(store);
+                let receipt = || {
+                    store
+                        .save_turn_info(id, start + 1, finished, Some(&mut writer))
+                        .unwrap()
+                };
+                assert!(if fast {
+                    tail_only(turn, "final receipt", receipt)
+                } else {
+                    receipt()
+                });
+                let stored = store.shared_blocks(id).unwrap();
+                assert_eq!(blocks::project(&stored).unwrap(), transcript.rows);
+                assert_eq!(stored[1], rich_source()[1]);
+                transcripts.push(comparable(stored));
+            }
+            assert_eq!(transcripts[0], transcripts[1], "turn {turn}");
+            let prompt = transcripts[0]
+                .iter()
+                .rev()
+                .find(|b| b["role"] == "user")
+                .unwrap();
+            assert_eq!(prompt["providerTurnId"], json!(format!("turn-{turn}")));
+            assert_eq!(prompt["durationMs"], json!(1_500));
+            assert_eq!(prompt["turnModel"]["name"], json!("Model"));
+        }
+    }
+}
+
+#[test]
 fn tail_saves_skip_rich_prefix_and_match_full_merge_across_appends_and_earlier_edits() {
     for bot in [false, true] {
         let (mut store, id, _, mut transcript) = fixture(bot);

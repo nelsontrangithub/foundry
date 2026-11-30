@@ -471,6 +471,30 @@ impl RunningTurn {
         }
         Ok(())
     }
+    /// Records the checkout before the provider can edit it. The baseline is
+    /// review evidence, not part of the composer transfer, so a slow capture
+    /// or one waiting on another session's must not hold the user's text.
+    /// Capture errors are persisted and shown in the review.
+    fn begin_checkpoint(&mut self) {
+        let settings = &self.input.settings;
+        let summary = &self.input.summary;
+        let cwd = settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd);
+        if settings.bot.is_some() || cwd == "~" {
+            return;
+        }
+        let Some(store) = checkpoint::store() else {
+            return;
+        };
+        let id = checkpoint::new_turn_id();
+        let session = summary.id.to_string();
+        let earlier = &self.transcript.rows[..self.start];
+        let _ = store.exclusive(|store| {
+            // An interrupted turn continues with this session's edit evidence.
+            store.capture(&session, cwd, &edited_paths(earlier))?;
+            store.begin_turn(&session, cwd, &id)
+        });
+        self.checkpoint = Some((cwd.to_owned(), id));
+    }
     fn prepare_request(
         &mut self,
         kind: Kind,
@@ -504,20 +528,6 @@ impl RunningTurn {
             )?
         };
         let cwd = settings.worktree_cwd.as_deref().unwrap_or(&summary.cwd);
-        if settings.bot.is_none()
-            && cwd != "~"
-            && let Some(store) = checkpoint::store()
-        {
-            let id = checkpoint::new_turn_id();
-            let session = summary.id.to_string();
-            // Capture errors are persisted and shown in the review.
-            let _ = store.exclusive(|store| {
-                // An interrupted turn continues with this session's edit evidence.
-                store.capture(&session, cwd, &edited_paths(earlier))?;
-                store.begin_turn(&session, cwd, &id)
-            });
-            self.checkpoint = Some((cwd.to_owned(), id));
-        }
         let mut prompt = provider::prepare_prompt(kind, &prompt, cwd, &settings.attachments)?;
         if !raw_native_command && self.user_prompt.contains("@note:") {
             prompt = locked(&self.store)?.apply_legacy_notes_to_turn(&self.user_prompt, prompt)?;
@@ -904,6 +914,8 @@ pub(super) fn run_turn_using(
                 })
                 .map_err(|_| "Window closed".to_owned())?;
         }
+        // The baseline precedes the provider, which may edit the checkout.
+        turn.begin_checkpoint();
         let cancel = turn.cancel.clone();
         // The running-work list attributes the provider and its tools to this session.
         let result = process::owned_turn(turn.session, &cancel, || {
