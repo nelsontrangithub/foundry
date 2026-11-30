@@ -66,6 +66,11 @@ opt-level = 1
 [profile.native-dev.package.foundry-runtime]
 opt-level = 1
 
+# The store parses and projects a conversation's history on every send.
+# Unoptimized, that held the composer about four times longer.
+[profile.native-dev.package.foundry-core]
+opt-level = 1
+
 # Checks need debug assertions and fast compilation, not an interactive app.
 # Keep dependencies optimized, including the QuickJS deadline contract above.
 [profile.verify]
