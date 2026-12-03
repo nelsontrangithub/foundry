@@ -112,6 +112,16 @@ pub(crate) struct FileEditor {
     autosave: Option<Task<()>>,
     autosave_enabled: bool,
     formatting: Option<Task<()>>,
+    /// Off for files another app owns the formatting of, such as vault notes.
+    format_on_save: bool,
+    /// The owner renders the file itself, such as a vault note: the editor stays on the
+    /// source and offers no Preview | Source switch.
+    source_only: bool,
+    /// Whether a text selection offers Add to chat. Off where the owner has no chat to add to.
+    add_to_chat: bool,
+    /// The owner says `path` no longer holds this draft's file, such as a vault note moved or
+    /// deleted outside the app. The editor neither reads nor writes it, and the owner says why.
+    detached: bool,
     change_index: usize,
     document: Option<TextDocument>,
     image: Option<Arc<Image>>,
@@ -150,6 +160,20 @@ impl FileEditor {
         path: String,
         cwd: String,
         git: Entity<ProjectGit>,
+        deferred: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::build(path, cwd, Some(git), deferred, cx)
+    }
+    /// An editor for a file outside any project, such as a vault note: it takes no checkout,
+    /// so it has no Git baseline, no Git polling and no second watch of its folder.
+    pub(crate) fn new_without_git(path: String, cwd: String, cx: &mut Context<Self>) -> Self {
+        Self::build(path, cwd, None, false, cx)
+    }
+    fn build(
+        path: String,
+        cwd: String,
+        git: Option<Entity<ProjectGit>>,
         deferred: bool,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -205,32 +229,33 @@ impl FileEditor {
                 }
             }),
         ];
-        let checkout = Path::new(&path)
+        let relative = Path::new(&path)
             .strip_prefix(&cwd)
             .ok()
             .and_then(Path::to_str)
             .filter(|relative| !relative.is_empty() && !cwd.is_empty() && cwd != "~")
-            .map(|relative| {
-                let entity = ProjectGit::checkout_for(&git, &cwd, cx);
-                subscriptions.push(cx.observe(&entity, |this, _, cx| {
-                    if this.visible
-                        && let Some(checkout) = &this.checkout
-                    {
-                        let revision = checkout
-                            .entity
-                            .read(cx)
-                            .editor_baseline_revision(&checkout.relative);
-                        if revision.is_none() || checkout.revision != revision {
-                            this.refresh_git(cx);
-                        }
+            .map(str::to_owned);
+        let checkout = git.zip(relative).map(|(git, relative)| {
+            let entity = ProjectGit::checkout_for(&git, &cwd, cx);
+            subscriptions.push(cx.observe(&entity, |this, _, cx| {
+                if this.visible
+                    && let Some(checkout) = &this.checkout
+                {
+                    let revision = checkout
+                        .entity
+                        .read(cx)
+                        .editor_baseline_revision(&checkout.relative);
+                    if revision.is_none() || checkout.revision != revision {
+                        this.refresh_git(cx);
                     }
-                }));
-                FileCheckout {
-                    entity,
-                    relative: relative.to_owned(),
-                    revision: None,
                 }
-            });
+            }));
+            FileCheckout {
+                entity,
+                relative,
+                revision: None,
+            }
+        });
         let viewer = cx.entity_id();
         cx.on_release(move |this, cx| {
             if this.visible
@@ -265,6 +290,10 @@ impl FileEditor {
             autosave: None,
             autosave_enabled,
             formatting: None,
+            format_on_save: true,
+            source_only: false,
+            add_to_chat: true,
+            detached: false,
             change_index: 0,
             document: None,
             image: None,
@@ -291,6 +320,91 @@ impl FileEditor {
             this.load(false, cx);
         }
         this
+    }
+    /// Whether saving runs the global format-on-save formatter. Vault notes turn it off: the
+    /// vault's app owns their formatting, and a reformat would churn its sync and history.
+    pub(crate) fn set_format_on_save(&mut self, enabled: bool) {
+        self.format_on_save = enabled;
+    }
+    /// Keep the editor on the file's source with no Preview | Source switch, for owners that
+    /// render the file themselves. Such an editor never writes the remembered view mode.
+    pub(crate) fn set_source_only(&mut self, source_only: bool) {
+        self.source_only = source_only;
+        if source_only {
+            self.preview = false;
+        }
+    }
+    /// Whether a text selection offers Add to chat. Owners with no chat turn it off.
+    pub(crate) fn set_add_to_chat(&mut self, enabled: bool) {
+        self.add_to_chat = enabled;
+        if !enabled {
+            self.selection.dismiss();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn previewing(&self) -> bool {
+        self.preview
+    }
+    pub(crate) fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+    /// Stop (or resume) reading and writing `path` while the draft stays. A detached editor
+    /// never recreates its file: only the owner writes the draft somewhere, on the user's word.
+    pub(crate) fn set_detached(&mut self, detached: bool, cx: &mut Context<Self>) {
+        if self.detached == detached {
+            return;
+        }
+        self.detached = detached;
+        if detached {
+            // The owner's message replaces the file's own errors, such as a missing file.
+            self.load_task = None;
+            self.autosave = None;
+            self.error = None;
+            self.load_error = None;
+            self.disk_changed = false;
+        } else {
+            self.load(false, cx);
+        }
+        cx.notify();
+    }
+    pub(crate) fn is_detached(&self) -> bool {
+        self.detached
+    }
+    /// Carry on at `path`, where the owner just wrote this draft as `document`: the editor
+    /// reads and writes it from now on, and only text typed since the write stays unsaved.
+    /// For editors without a checkout, whose baseline is the disk alone.
+    pub(crate) fn adopt(
+        &mut self,
+        path: String,
+        cwd: String,
+        document: TextDocument,
+        cx: &mut Context<Self>,
+    ) {
+        debug_assert!(self.checkout.is_none(), "a checkout tracks one path");
+        self.input
+            .update(cx, |input, _| input.set_editor_path(path.clone()));
+        self.path = path;
+        self.cwd = cwd;
+        self.detached = false;
+        self.error = None;
+        self.load_error = None;
+        self.disk_changed = false;
+        self.disk_revision = None;
+        self.document = Some(document);
+        self.edited(cx);
+    }
+    #[cfg(test)]
+    pub(crate) fn format_on_save(&self) -> bool {
+        self.format_on_save
+    }
+    #[cfg(test)]
+    pub(crate) fn has_checkout(&self) -> bool {
+        self.checkout.is_some()
+    }
+    /// The message the editor shows above the text, such as a failed save.
+    #[cfg(test)]
+    pub(crate) fn error(&self) -> Option<&str> {
+        self.error.as_deref()
     }
     pub(crate) fn navigate(&mut self, line: usize, column: usize, cx: &mut Context<Self>) {
         self.navigation = Some((line, column));
@@ -525,6 +639,9 @@ impl FileEditor {
         }
     }
     fn toggle_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.source_only {
+            return;
+        }
         self.selection.dismiss();
         self.preview = !self.preview;
         crate::preference_writes::remember(cx, |prefs| {
@@ -560,9 +677,10 @@ impl gpui::Render for FileEditor {
                 .items_center()
                 .gap_1p5()
                 .when(!self.preview, |d| d.child(self.word_wrap_control(cx)))
-                .when(self.is_markdown() || self.is_svg(), |d| {
-                    d.child(self.view_mode_control(cx))
-                })
+                .when(
+                    !self.source_only && (self.is_markdown() || self.is_svg()),
+                    |d| d.child(self.view_mode_control(cx)),
+                )
                 .into_any_element()
         });
         let selection_menu = self.code_selection_menu(window, cx);

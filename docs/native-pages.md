@@ -1,6 +1,6 @@
 # Native page design
 
-Notes, Automations, the GitHub/GitLab/Jira Inbox, Todos and Search use the compact native page controls in `crates/foundry-gpui/src/controls/page.rs`. These helpers own presentation; each page retains its own data, navigation, editing and asynchronous work. Recording controls and meeting transcripts are part of Notes.
+Notes, Obsidian, Automations, the GitHub/GitLab/Jira Inbox, Todos and Search use the compact native page controls in `crates/foundry-gpui/src/controls/page.rs`. These helpers own presentation; each page retains its own data, navigation, editing and asynchronous work. Recording controls and meeting transcripts are part of Notes.
 
 An automation editor saves against the revision it opened. Changes from another pane or window require Reset before the older editor can write or start a run. Typing during a save remains in the editor for the next save. Run now uses the same saved definition that was validated when the run receipt was written.
 
@@ -52,6 +52,8 @@ Side-by-side lists and documents use `detail_pane` for the document's left edge,
 Notes, Inbox and Automations use each pane’s allocated width for their 900 px single-column breakpoint, or the window viewport when shown standalone. Back returns to the list while retaining the selection, draft and reading position. Resizing and unchanged recording refreshes do not replace the document or reset its scroll owner. Background capture updates leave a narrow page’s list open. Selecting Preview or Source while the recording attachment loads changes presentation without canceling the document load; separate load and presentation generations prevent stale loads and unwanted summary navigation. Direct and queued loads retain newer explicit tab choices over default or saved draft sections. The pending note identity and explicit tab stay together through discard, deletion, any required draft save, and queued loading. Repeated refreshes reuse that request; a failed discard or deletion can save retained edits before opening the selected attachment. Automation gallery cards become one column. To-do columns wrap to the actual tile width, while sidebar boards stack vertically. Search retains the same scopes and results, truncating long paths within the available width.
 
 ## Documents
+
+The [Obsidian](obsidian.md) page uses `markdown::Document::vault` for a vault note's preview, with wikilinks, embeds and a properties block resolved against the in-memory vault index. Its **Preview** and **Edit** tabs use the same flat tabs; Edit hosts the shared file editor on the note's file with Git and format-on-save off.
 
 Notes uses `markdown::Document` for authored Markdown and attached recording summaries. Inbox uses the same Markdown primitives and flowing-row styling while retaining its own measured, virtualized document and discussion list. Each page owns scrolling. Source editing uses the shared native input editor with the storage format's byte limit.
 

@@ -424,6 +424,153 @@ fn independent_notes_tile_beside_sessions_and_close_the_originating_pane(cx: &mu
 }
 
 #[gpui::test]
+fn the_obsidian_page_closes_its_own_pane(cx: &mut TestAppContext) {
+    let (window, _, _) = window(cx);
+    let obsidian = AppPane::App(AppView::Obsidian);
+    let page = window
+        .update(cx, |shell, w, cx| {
+            shell.workspace.preferences.obsidian = true;
+            shell.open_obsidian(w, cx);
+            assert!(shell.app_pane_id(&obsidian).is_some());
+            shell.page_tabs.obsidian.clone().unwrap()
+        })
+        .unwrap();
+    window
+        .update(cx, |_, _, cx| {
+            page.update(cx, |_, cx| cx.emit(crate::obsidian::PageEvent::Close))
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, _| {
+            assert!(shell.app_pane_id(&obsidian).is_none())
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn leaving_or_closing_the_obsidian_page_saves_the_note_being_edited(cx: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let (window, _, session) = window(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let note = folder.path().join("a.md");
+    std::fs::write(&note, "# A").unwrap();
+    let obsidian = AppPane::App(AppView::Obsidian);
+    let open_page = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, w, cx| {
+                // Shell publishes its preferences, which point the app-wide vault here.
+                shell.workspace.preferences.obsidian = true;
+                shell.workspace.preferences.obsidian_vault =
+                    Some(folder.path().to_string_lossy().into_owned());
+                shell.open_obsidian(w, cx);
+                shell.page_tabs.obsidian.clone().unwrap()
+            })
+            .unwrap()
+    };
+    let page = open_page(cx);
+    cx.run_until_parked();
+    assert!(cx.update(|cx| crate::obsidian::vault(cx).read(cx).index().is_some()));
+    let type_into_note = |cx: &mut TestAppContext, text: &str| {
+        let editor = window
+            .update(cx, |_, w, cx| {
+                page.update(cx, |page, cx| page.edit_note("a.md", w, cx))
+            })
+            .unwrap()
+            .expect("the note opens in Edit");
+        cx.run_until_parked();
+        window
+            .update(cx, |_, w, cx| {
+                let input = editor.read(cx).input.clone();
+                input.update(cx, |input, cx| {
+                    input.replace_text_in_range(None, text, w, cx)
+                });
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert!(editor.read_with(cx, |editor, _| editor.is_dirty()));
+        editor
+    };
+    let leave_for_chat = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, w, cx| shell.open(session, w, cx))
+            .unwrap();
+        cx.run_until_parked();
+    };
+    // Close the page's pane from behind the chat, where nothing leaves the page. The close
+    // waits for the draft's save, without an error, while the pane stays.
+    let close_from_behind = |cx: &mut TestAppContext, by_tab: bool| {
+        window
+            .update(cx, |shell, w, cx| {
+                assert_eq!(shell.workspace.active, Some(session));
+                let pane = shell.app_pane_id(&obsidian).unwrap();
+                if by_tab {
+                    let tab = TitleTab::Workspace(shell.workspace.tab_of(pane).unwrap());
+                    shell.close_title_tabs(&[tab], None, w, cx);
+                } else {
+                    shell.close_pane(pane, w, cx);
+                }
+                assert_eq!(shell.app_pane_id(&obsidian), Some(pane));
+                assert!(page.read(cx).close_pending());
+                assert!(shell.error.is_none());
+                assert_eq!(shell.workspace.active, Some(session));
+            })
+            .unwrap();
+        cx.run_until_parked();
+    };
+    let saved_as_edited =
+        |cx: &mut TestAppContext, editor: &Entity<crate::file_tools::file_editor::FileEditor>| {
+            let saved = std::fs::read_to_string(&note).unwrap();
+            assert_eq!(
+                saved,
+                editor.read_with(cx, |editor, cx| editor.input.read(cx).content.to_string())
+            );
+            saved
+        };
+    let pane_open = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |shell, _, _| shell.app_pane_id(&obsidian).is_some())
+            .unwrap()
+    };
+
+    // Leaving the page for a chat is the user's save.
+    type_into_note(cx, "left ");
+    leave_for_chat(cx);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "left # A");
+
+    // Closing the pane saves first, then closes by the same path once the save lands.
+    let editor = type_into_note(cx, "closed ");
+    close_from_behind(cx, false);
+    assert!(!pane_open(cx));
+    let saved = saved_as_edited(cx, &editor);
+    assert!(saved.contains("closed ") && saved.contains("left "));
+
+    // The same holds for closing the pane's title tab.
+    open_page(cx);
+    leave_for_chat(cx);
+    let editor = type_into_note(cx, "tab ");
+    close_from_behind(cx, true);
+    assert!(!pane_open(cx));
+    saved_as_edited(cx, &editor);
+
+    // A failed save keeps the pane open, its draft and the editor's message in view.
+    open_page(cx);
+    leave_for_chat(cx);
+    let editor = type_into_note(cx, "failed ");
+    std::fs::write(&note, "external").unwrap();
+    close_from_behind(cx, false);
+    assert!(pane_open(cx));
+    window
+        .update(cx, |_, _, cx| {
+            assert!(!page.read(cx).close_pending());
+            assert!(page.read(cx).has_unsaved_edits(cx));
+            assert!(editor.read(cx).error().unwrap().contains("changed on disk"));
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "external");
+}
+
+#[gpui::test]
 fn disabling_a_feature_keeps_its_session_sibling_and_draft(cx: &mut TestAppContext) {
     let (window, _, session) = window(cx);
     window

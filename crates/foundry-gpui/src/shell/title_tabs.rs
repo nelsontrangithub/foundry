@@ -374,6 +374,7 @@ impl Shell {
                 app_views::AppView::Notes => self.open_notes(window, cx),
                 app_views::AppView::Automations => self.open_automations(window, cx),
                 app_views::AppView::Todos => self.open_todos(window, cx),
+                app_views::AppView::Obsidian => self.open_obsidian(window, cx),
             },
             TitleTab::Workspace(id) => {
                 let Some(focus) = self.available_tab_focus(*id, cx) else {
@@ -490,6 +491,14 @@ impl Shell {
             if let TitleTab::Workspace(id) = tab {
                 for pane in self.workspace.layout(*id).leaf_ids() {
                     if !self.prepare_app_pane_close(pane, cx) {
+                        let (tabs, preferred) = (tabs.to_vec(), preferred.clone());
+                        self.close_after_save(
+                            pane,
+                            move |this, window, cx| {
+                                this.close_title_tabs_confirmed(&tabs, preferred, window, cx)
+                            },
+                            cx,
+                        );
                         return;
                     }
                 }

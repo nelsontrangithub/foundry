@@ -430,7 +430,7 @@ fn bot_metrics_preserve_copy_note_and_quote_actions(cx: &mut TestAppContext) {
         .update(visual, |view, _, cx| {
             assert!(view.note_pending.contains(&1));
             view.note_result(1, Ok(()), cx);
-            assert!(view.note_feedback[&1].is_ok());
+            assert_eq!(view.note_shown(1), Some(Ok(())));
         })
         .unwrap();
     visual.simulate_click(quote, Default::default());
@@ -438,6 +438,61 @@ fn bot_metrics_preserve_copy_note_and_quote_actions(cx: &mut TestAppContext) {
     assert_eq!(*quotes.borrow(), vec!["Checked.".to_owned()]);
     hover_metrics(window, visual, 1);
     assert!(tooltip_text(visual).contains("Cache hit 98% · Output 30 tok/s"));
+}
+
+#[gpui::test]
+fn save_to_obsidian_appears_only_when_ready_and_emits_its_request(cx: &mut TestAppContext) {
+    for bot in [false, true] {
+        let window = fixture(cx, bot);
+        let saves = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _subscription = window
+            .update(cx, |_, _, cx| {
+                let saves = saves.clone();
+                cx.subscribe(&cx.entity(), move |_, _, event: &ResponseRequest, _| {
+                    if let ResponseRequest::SaveObsidian { turn, text, anchor } = event {
+                        saves.borrow_mut().push((*turn, text.clone(), anchor.get()));
+                    }
+                })
+            })
+            .unwrap();
+        let visual = &mut VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_resize(size(px(900.), px(600.)));
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        // Hovering reveals a Bot's actions; without a vault there is no button.
+        hover_metrics(window, visual, 1);
+        assert!(
+            visual.debug_bounds("response-obsidian-1").is_none(),
+            "bot={bot}"
+        );
+
+        window
+            .update(visual, |view, _, cx| view.set_obsidian_ready(true, cx))
+            .unwrap();
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        let button = visual
+            .debug_bounds("response-obsidian-1")
+            .unwrap_or_else(|| panic!("bot={bot}: shown once a vault is ready"));
+        let metrics = window
+            .update(visual, |view, _, _| {
+                if !view.bot {
+                    let note = view.action_anchors[&(1, "note")].get().unwrap();
+                    assert!(note.right() <= button.left(), "after Save as note");
+                }
+                view.action_anchors[&(1, "metrics")].get().unwrap()
+            })
+            .unwrap();
+        assert!(button.right() <= metrics.left(), "bot={bot}");
+
+        visual.simulate_click(button.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(
+            *saves.borrow(),
+            vec![(1, "Checked.".to_owned(), Some(button))],
+            "bot={bot}: the request carries the reply and the button as its anchor"
+        );
+    }
 }
 
 // Uses GPUI's existing offscreen native capture path; never opens the shell,
@@ -517,4 +572,65 @@ fn native_metrics_hover_capture() {
                 .unwrap();
         }
     }
+}
+
+#[gpui::test]
+fn a_success_timer_never_clears_newer_save_feedback_on_its_reply(cx: &mut TestAppContext) {
+    let window = fixture(cx, false);
+    let half = std::time::Duration::from_millis(1_000);
+    let shown = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |view, _, _| {
+                (view.note_shown(1), view.obsidian_shown(1))
+            })
+            .unwrap()
+    };
+    let changed = || Err::<(), String>("The note changed while saving. Try again.".into());
+    let full = || Err::<(), String>("No space left on device".into());
+
+    // Both saves succeed; a second save of the same reply fails within two seconds.
+    window
+        .update(cx, |view, _, cx| {
+            view.note_result(1, Ok(()), cx);
+            view.obsidian_saving(1, cx);
+            view.obsidian_result(1, Ok(()), cx);
+        })
+        .unwrap();
+    cx.executor().advance_clock(half);
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, cx| {
+            view.note_result(1, full(), cx);
+            view.obsidian_saving(1, cx);
+            view.obsidian_result(1, changed(), cx);
+        })
+        .unwrap();
+    // The first success's timer fires; the errors stay until the user acts on them.
+    cx.executor().advance_clock(half * 3);
+    cx.run_until_parked();
+    assert_eq!(shown(cx), (Some(full()), Some(changed())));
+
+    // A later success keeps its own two seconds, even past an earlier success's timer.
+    window
+        .update(cx, |view, _, cx| {
+            view.note_result(1, Ok(()), cx);
+            view.obsidian_saving(1, cx);
+            view.obsidian_result(1, Ok(()), cx);
+        })
+        .unwrap();
+    cx.executor().advance_clock(half);
+    cx.run_until_parked();
+    window
+        .update(cx, |view, _, cx| {
+            view.note_result(1, Ok(()), cx);
+            view.obsidian_saving(1, cx);
+            view.obsidian_result(1, Ok(()), cx);
+        })
+        .unwrap();
+    cx.executor().advance_clock(half);
+    cx.run_until_parked();
+    assert_eq!(shown(cx), (Some(Ok(())), Some(Ok(()))), "still showing");
+    cx.executor().advance_clock(half);
+    cx.run_until_parked();
+    assert_eq!(shown(cx), (None, None), "its own timer clears it");
 }

@@ -3,8 +3,9 @@ use super::*;
 use foundry_ui::radius;
 
 impl TranscriptView {
-    /// TurnDuration with `revealOnHover`: copy, save as note and quote in
-    /// the turn's fixed gap, then its time, shown while the turn is hovered.
+    /// TurnDuration with `revealOnHover`: copy, save as note, Save to Obsidian
+    /// (with a vault) and quote in the turn's fixed gap, then its time, shown
+    /// while the turn is hovered.
     pub(super) fn bot_actions(
         &mut self,
         turn: usize,
@@ -12,13 +13,22 @@ impl TranscriptView {
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
+        let saved = self
+            .note_feedback
+            .get(&turn)
+            .is_some_and(|(_, r)| r.is_ok());
         let pending = self.note_pending.contains(&turn);
+        // A vault write in flight or its failure keeps the strip shown, like a note save.
+        let obsidian_busy = self.obsidian_pending.contains(&turn)
+            || self
+                .obsidian_feedback
+                .get(&turn)
+                .is_some_and(|(_, r)| r.is_err());
         let opacity = match self.hovered_turn {
             Some((hovered, since)) if hovered == turn => {
                 (since.elapsed().as_secs_f32() / HOVER_FADE).min(1.)
             }
-            _ if copied || pending => 1.,
+            _ if copied || pending || obsidian_busy => 1.,
             _ => 0.,
         };
         // Group identity owns the actions, but accounting belongs to one
@@ -43,12 +53,14 @@ impl TranscriptView {
                 .bg(content(0.25))
         };
         let empty = output.is_empty();
+        let obsidian = self.obsidian_ready && !empty;
         let mut actions = div().flex().flex_shrink_0().items_center().gap_1();
         if empty {
             actions = actions.child(icon("check", 14.).text_color(content(0.4)));
         } else {
             let text = output.clone();
             let quote = output.clone();
+            let vault_text = obsidian.then(|| output.clone());
             actions = actions
                 .child(
                     response_actions::button(
@@ -103,28 +115,43 @@ impl TranscriptView {
                             cx.notify();
                         }
                     })),
-                )
-                .child(
-                    response_actions::button(
-                        turn,
-                        "bot-quote-response",
-                        "Quote response",
-                        "comment-add",
-                        false,
-                    )
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        cx.emit(BotResponseAction::Quote {
-                            text: quote.clone(),
-                            window: window.window_handle(),
-                        })
-                    })),
                 );
+            if let Some(text) = vault_text {
+                let anchor = self
+                    .action_anchors
+                    .entry((turn, "obsidian"))
+                    .or_default()
+                    .clone();
+                actions = actions.child(self.obsidian_button(turn, text, anchor, cx));
+            }
+            actions = actions.child(
+                response_actions::button(
+                    turn,
+                    "bot-quote-response",
+                    "Quote response",
+                    "comment-add",
+                    false,
+                )
+                .on_click(cx.listener(move |_, _, window, cx| {
+                    cx.emit(BotResponseAction::Quote {
+                        text: quote.clone(),
+                        window: window.window_handle(),
+                    })
+                })),
+            );
         }
         if metrics.is_some() {
             // Reserve the complete strip so the sibling clock cannot overlap
             // the buttons during intrinsic flex measurement.
+            let buttons = if empty {
+                14.
+            } else if obsidian {
+                100.
+            } else {
+                74.
+            };
             actions = actions
-                .w(px(if empty { 14. } else { 74. } + 29.))
+                .w(px(buttons + 29.))
                 .child(self.response_metrics_button(turn, cx));
         }
         div()
@@ -149,6 +176,10 @@ impl TranscriptView {
                         .child(foundry_core::response::local_clock(time)),
                 )
             })
+            .children(
+                self.obsidian_error(turn)
+                    .map(|error| error.min_w_0().truncate()),
+            )
             .children(self.response_metrics_tooltip(turn, &info))
             .into_any_element()
     }

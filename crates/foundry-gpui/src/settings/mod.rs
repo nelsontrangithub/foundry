@@ -271,6 +271,7 @@ pub(crate) struct SettingsView {
     selected_project: String,
     mcp_filter: String,
     inbox: pages::InboxState,
+    obsidian: pages::ObsidianState,
     meeting_editor: Option<pages::connectors::MeetingEditor>,
     meeting_toggle_error: Option<String>,
     skill_preview: Option<std::path::PathBuf>,
@@ -516,6 +517,7 @@ impl SettingsView {
             selected_project,
             mcp_filter: "all".into(),
             inbox: pages::InboxState::default(),
+            obsidian: pages::ObsidianState::default(),
             meeting_editor: None,
             meeting_toggle_error: None,
             skill_preview: None,
@@ -688,8 +690,9 @@ impl SettingsView {
     }
     pub(crate) fn set_preferences(&mut self, prefs: &Preferences, cx: &mut Context<Self>) {
         if &self.prefs != prefs {
-            let navigation_changed =
-                self.prefs.notes != prefs.notes || self.prefs.todos != prefs.todos;
+            let navigation_changed = self.prefs.notes != prefs.notes
+                || self.prefs.todos != prefs.todos
+                || self.prefs.obsidian != prefs.obsidian;
             if self.dictation_words_input.read(cx).content.as_ref() == self.prefs.dictation_words
                 && self.prefs.dictation_words != prefs.dictation_words
             {
@@ -702,6 +705,7 @@ impl SettingsView {
                 self.select_section(self.section, cx);
                 self.search_active = 0;
             }
+            self.sync_obsidian(cx);
             self.notification_deadline(cx);
             cx.notify();
         }
@@ -713,6 +717,7 @@ impl SettingsView {
             Section::Jira => self.ctx.inbox_connectors.enabled("jira"),
             Section::Notes => self.prefs.notes,
             Section::Todos => self.prefs.todos,
+            Section::Obsidian => self.prefs.obsidian,
             _ => true,
         }
     }
@@ -757,6 +762,7 @@ impl SettingsView {
             self.scroll.set_offset(gpui::point(px(0.), px(0.)));
             cx.notify();
         }
+        self.sync_obsidian(cx);
     }
     /// Consume Escape at the innermost Settings surface before the shell closes Settings.
     pub(crate) fn dismiss_transient(

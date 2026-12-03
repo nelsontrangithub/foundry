@@ -313,9 +313,11 @@ impl Shell {
                     this.workspace.preferences.apply_edits(before, after);
                     let prefs = &this.workspace.preferences;
                     window.set_ui_scale(prefs.interface_scale(), cx);
-                    for (enabled, view) in
-                        [(prefs.notes, AppView::Notes), (prefs.todos, AppView::Todos)]
-                    {
+                    for (enabled, view) in [
+                        (prefs.notes, AppView::Notes),
+                        (prefs.todos, AppView::Todos),
+                        (prefs.obsidian, AppView::Obsidian),
+                    ] {
                         if !enabled {
                             let tab = TitleTab::App(view);
                             this.workspace.title_order.retain(|entry| *entry != tab);

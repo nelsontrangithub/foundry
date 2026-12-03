@@ -35,6 +35,7 @@ mod metal_tests;
 mod native_view;
 mod notes;
 mod notifications;
+mod obsidian;
 mod panel_kit;
 mod pickers;
 mod popover;

@@ -16,6 +16,7 @@ use gpui::{
     Subscription, Window, actions, div, prelude::*, px,
 };
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -31,6 +32,17 @@ pub(crate) fn bind(cx: &mut App) {
     ]);
 }
 pub(crate) struct ModePicked(pub &'static str);
+/// A vault note was picked: the composer attaches this file instead of inserting text.
+pub(crate) struct AttachPicked(pub PathBuf);
+
+pub(crate) const OVERSIZED_NOTICE: &str = "over 128 KB: the agent gets its path only";
+
+/// What an attachment of `bytes` tells the user before sending: a text file over the
+/// text cap reaches the agent as its path only (`composer::prepare_prompt`).
+pub(crate) fn chip_notice(bytes: u64, image: bool) -> Option<&'static str> {
+    (!image && bytes > composer::MAX_TEXT_ATTACHMENT_BYTES as u64).then_some(OVERSIZED_NOTICE)
+}
+
 #[derive(Clone)]
 struct Choice {
     label: String,
@@ -39,12 +51,16 @@ struct Choice {
     mode: Option<&'static str>,
     file: bool,
     server: Option<foundry_core::mcp::McpConnection>,
+    /// The file a pick attaches, for vault notes.
+    attach: Option<PathBuf>,
 }
 pub(crate) struct Completion {
     input: Entity<input::Input>,
     bot_chat: bool,
     store: Option<foundry_runtime::runtime::Database>,
     notes: Vec<foundry_core::notes::NoteSummary>,
+    /// The Obsidian vault's notes, only while the feature is on.
+    vault: Option<Arc<foundry_core::obsidian::VaultIndex>>,
     cwd: String,
     token: Option<Token>,
     dismissed: Option<Token>,
@@ -73,6 +89,7 @@ pub(crate) struct Completion {
     _observe: Subscription,
 }
 impl EventEmitter<ModePicked> for Completion {}
+impl EventEmitter<AttachPicked> for Completion {}
 impl Drop for Completion {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -90,6 +107,7 @@ impl Completion {
             bot_chat: false,
             store: None,
             notes: Vec::new(),
+            vault: None,
             cwd,
             token: None,
             dismissed: None,
@@ -143,6 +161,30 @@ impl Completion {
     pub(crate) fn inline_field(mut self) -> Self {
         self.inline_field = true;
         self
+    }
+    /// Offer the vault's notes under `@`, or none. Every published scan arrives here,
+    /// so an unchanged index skips the work and only an open popover re-ranks.
+    pub(crate) fn set_vault(
+        &mut self,
+        index: Option<Arc<foundry_core::obsidian::VaultIndex>>,
+        cx: &mut Context<Self>,
+    ) {
+        let same = match (&self.vault, &index) {
+            (Some(shown), Some(index)) => Arc::ptr_eq(shown, index),
+            (shown, index) => shown.is_none() && index.is_none(),
+        };
+        if same {
+            return;
+        }
+        self.vault = index;
+        if self.token.is_some() {
+            self.rank();
+            cx.notify();
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn vault_for_test(&self) -> Option<Arc<foundry_core::obsidian::VaultIndex>> {
+        self.vault.clone()
     }
     pub(crate) fn composer_probe(&self) -> impl IntoElement {
         // Include the composer's 1px border instead of measuring its padded
@@ -531,6 +573,7 @@ impl Completion {
                     mode: None,
                     file: false,
                     server: Some(server),
+                    attach: None,
                 })
                 .collect();
         } else if token.trigger == Trigger::Mention {
@@ -543,6 +586,7 @@ impl Completion {
                     mode: None,
                     file: true,
                     server: None,
+                    attach: None,
                 })
                 .collect();
             let query = token
@@ -579,7 +623,35 @@ impl Completion {
                     mode: None,
                     file: false,
                     server: None,
+                    attach: None,
                 }));
+            // `@note/` names the app's own notes, so vault notes join only other queries.
+            if let Some(index) = self
+                .vault
+                .as_ref()
+                .filter(|_| !token.query.starts_with("note/"))
+            {
+                self.choices
+                    .extend(index.search(&token.query, 8).into_iter().map(|note| {
+                        let mut detail = match note.relative.rsplit_once('/') {
+                            Some((folder, _)) => format!("Obsidian · {folder}"),
+                            None => "Obsidian".to_owned(),
+                        };
+                        if let Some(notice) = chip_notice(note.bytes, false) {
+                            detail.push_str(" · ");
+                            detail.push_str(notice);
+                        }
+                        Choice {
+                            label: note.name.clone(),
+                            detail,
+                            insertion: String::new(),
+                            mode: None,
+                            file: true,
+                            server: None,
+                            attach: Some(index.root.join(&note.relative)),
+                        }
+                    }));
+            }
         } else {
             let mut choices = Vec::new();
             for (id, label, detail) in [
@@ -625,6 +697,7 @@ impl Completion {
                             mode: (!matches!(id, "compact" | "btw")).then_some(id),
                             file: false,
                             server: None,
+                            attach: None,
                         },
                     ));
                 }
@@ -672,6 +745,7 @@ impl Completion {
                             mode: None,
                             file: false,
                             server: None,
+                            attach: None,
                         },
                     ));
                 }
@@ -709,6 +783,7 @@ impl Completion {
                             mode: None,
                             file: false,
                             server: None,
+                            attach: None,
                         },
                     ));
                 }
@@ -779,6 +854,9 @@ impl Completion {
             self.selected_mcp.push((token.clone(), server.clone()));
             self.known.insert(token.clone());
             format!("{token} ")
+        } else if choice.attach.is_some() {
+            // An attached note leaves no text behind; its chip carries it.
+            String::new()
         } else {
             match choice.mode {
                 Some(mode) => format!("/{mode} "),
@@ -796,6 +874,9 @@ impl Completion {
         self.token = None;
         if let Some(mode) = choice.mode {
             cx.emit(ModePicked(mode));
+        }
+        if let Some(path) = choice.attach {
+            cx.emit(AttachPicked(path));
         }
         window.focus(&self.input.focus_handle(cx), cx);
         cx.notify();
@@ -874,8 +955,14 @@ impl Render for Completion {
                                 .items_center()
                                 .justify_center()
                                 .child(if choice.file {
+                                    // A vault note's label drops `.md`; its file name keeps it.
+                                    let name = choice
+                                        .attach
+                                        .as_deref()
+                                        .and_then(Path::file_name)
+                                        .map(|name| name.to_string_lossy());
                                     foundry_ui::file_icons::file_type_icon(
-                                        &choice.label,
+                                        name.as_deref().unwrap_or(&choice.label),
                                         false,
                                         false,
                                         16.,

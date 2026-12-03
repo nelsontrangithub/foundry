@@ -213,6 +213,74 @@ fn response_target_picker_preserves_model_effort_and_working_copy(cx: &mut TestA
 }
 
 #[gpui::test]
+fn save_to_obsidian_appends_the_reply_to_the_note_picked_through_its_menu(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    std::fs::write(folder.path().join("Plan.md"), "# Plan\n").unwrap();
+    std::fs::write(folder.path().join("Inbox.md"), "").unwrap();
+    let window = conversation(cx);
+    window
+        .update(cx, |view, _, cx| {
+            view.summary.has_messages = true;
+            cx.set_global(foundry_ui::preferences::Preferences {
+                obsidian: true,
+                ..Default::default()
+            });
+            crate::obsidian::vault(cx).update(cx, |vault, cx| {
+                vault.configure(Some(folder.path().to_path_buf()), cx)
+            });
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let title = window
+        .update(cx, |view, window, cx| {
+            view.response_request(
+                &ResponseRequest::SaveObsidian {
+                    turn: 1,
+                    text: "The footer is ready.".into(),
+                    anchor: AnchorSlot::default(),
+                },
+                window,
+                cx,
+            );
+            view.display_title()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let surface = |cx: &mut TestAppContext| {
+        window
+            .update(cx, |view, _, _| {
+                view.obsidian_save.as_ref().map(|open| match open.surface {
+                    crate::obsidian::SaveMenu::Destinations(_) => "menu",
+                    crate::obsidian::SaveMenu::Notes(_) => "picker",
+                })
+            })
+            .unwrap()
+    };
+    assert_eq!(surface(cx), Some("menu"));
+
+    // Enter takes "Choose note…", the menu's one available row.
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+    assert_eq!(surface(cx), Some("picker"));
+    cx.simulate_input(window.into(), "plan");
+    cx.simulate_keystrokes(window.into(), "enter");
+    cx.run_until_parked();
+
+    assert_eq!(surface(cx), None);
+    assert!(input_focused(window, cx));
+    let text = std::fs::read_to_string(folder.path().join("Plan.md")).unwrap();
+    let source = format!("— Foundry · {title} · ");
+    assert!(
+        text.starts_with("# Plan\n\nThe footer is ready.\n\n") && text.contains(&source),
+        "{text:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(folder.path().join("Inbox.md")).unwrap(),
+        ""
+    );
+}
+
+#[gpui::test]
 fn observed_head_belongs_to_the_effective_checkout(cx: &mut TestAppContext) {
     use crate::git_status::GitHeadChanged;
     use foundry_core::scm::LocalHead;

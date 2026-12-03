@@ -199,3 +199,130 @@ fn saving_a_clean_file_still_applies_the_format_on_save_preference(cx: &mut Test
     );
     std::fs::remove_file(path).unwrap();
 }
+
+#[gpui::test]
+fn only_an_editor_built_without_git_takes_no_checkout(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("note.md");
+    std::fs::write(&path, "# Note").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let cwd = directory.path().to_string_lossy().into_owned();
+    let catalog = cx.new(|_| crate::git_status::CheckoutCatalog::default());
+    // Review's construction is unchanged: a ProjectGit naming no project still checks out the
+    // working copy the file is in.
+    let review = cx.new(|cx| {
+        let git = cx.new(|cx| ProjectGit::shared(String::new(), catalog.clone(), cx));
+        FileEditor::new_in_working_copy(path.clone(), cwd.clone(), git, false, cx)
+    });
+    let vault = cx.new(|cx| FileEditor::new_without_git(path.clone(), cwd.clone(), cx));
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert!(review.read(cx).has_checkout());
+        assert!(!vault.read(cx).has_checkout());
+        assert_eq!(catalog.read(cx).live_checkouts(), 1);
+        assert_eq!(vault.read(cx).input.read(cx).content.as_ref(), "# Note");
+    });
+}
+
+/// A visible editor on a Markdown file with its heading's text selected, drawn until the
+/// selection's menu would show. `owner` sets the editor up as its owner does.
+fn markdown_editor_with_a_selection(
+    cx: &mut TestAppContext,
+    owner: fn(&mut FileEditor),
+) -> (
+    tempfile::TempDir,
+    gpui::WindowHandle<FileEditor>,
+    gpui::VisualTestContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("note.md");
+    std::fs::write(&path, "# Heading\n\nSome words here.\n").unwrap();
+    let path = path.to_string_lossy().into_owned();
+    let cwd = directory.path().to_string_lossy().into_owned();
+    cx.update(|cx| {
+        // Review's remembered mode would open Markdown rendered.
+        cx.set_global(foundry_ui::preferences::Preferences {
+            file_view_mode: "preview".into(),
+            ..Default::default()
+        });
+        crate::input::bind(cx);
+        bind(cx);
+    });
+    let window = cx.update(|cx| {
+        cx.open_window(Default::default(), |_, cx| {
+            cx.new(|cx| {
+                let mut editor = FileEditor::new_without_git(path, cwd, cx);
+                owner(&mut editor);
+                editor.set_visible(true, cx);
+                editor
+            })
+        })
+        .unwrap()
+    });
+    let mut visual = gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |editor, window, cx| {
+            // Source view, as a user who picked Source would see it; a source-only editor
+            // is already there.
+            if editor.preview {
+                editor.toggle_preview(window, cx);
+            }
+            window.focus(&editor.input.focus_handle(cx), cx);
+            editor
+                .input
+                .update(cx, |input, cx| input.select_range(2..9, cx));
+        })
+        .unwrap();
+    // Draw, deliver the frame the menu waits on to place itself, and draw again.
+    for _ in 0..2 {
+        visual.run_until_parked();
+        visual.refresh().unwrap();
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+    }
+    visual.run_until_parked();
+    visual.refresh().unwrap();
+    (directory, window, visual)
+}
+
+fn file_view_mode(cx: &mut gpui::VisualTestContext) -> String {
+    cx.update(|_, cx| {
+        cx.global::<foundry_ui::preferences::Preferences>()
+            .file_view_mode
+            .clone()
+    })
+}
+
+#[gpui::test]
+fn owner_switches_hide_the_view_mode_control_and_add_to_chat(cx: &mut TestAppContext) {
+    // With the defaults Review keeps: a Preview | Source control that remembers the choice,
+    // and Add to chat on a selection.
+    let (_folder, _, mut visual) = markdown_editor_with_a_selection(cx, |_| {});
+    assert!(visual.debug_bounds("file-view-mode").is_some());
+    assert!(visual.debug_bounds("file-add-to-chat").is_some());
+    assert_eq!(
+        file_view_mode(&mut visual),
+        "source",
+        "the control writes it"
+    );
+
+    // An owner that renders its own preview and has no chat to add to.
+    let (_folder, window, mut visual) = markdown_editor_with_a_selection(cx, |editor| {
+        editor.set_source_only(true);
+        editor.set_add_to_chat(false);
+    });
+    assert!(visual.debug_bounds("file-view-mode").is_none());
+    assert!(visual.debug_bounds("file-add-to-chat").is_none());
+    window
+        .update(&mut visual, |editor, window, cx| {
+            assert!(
+                !editor.preview,
+                "Markdown opens in source despite the preference"
+            );
+            assert!(editor.input.read(cx).selection_range() == (2..9));
+            editor.toggle_preview(window, cx);
+            assert!(!editor.preview, "nothing switches it to the rendered view");
+        })
+        .unwrap();
+    assert_eq!(file_view_mode(&mut visual), "preview", "never written");
+}

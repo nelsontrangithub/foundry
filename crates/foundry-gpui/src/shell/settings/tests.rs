@@ -185,6 +185,8 @@ fn settings_replace_native_rail_and_tabs_and_return_to_the_same_session(cx: &mut
     window
         .update(cx, |shell, w, cx| {
             w.resize(gpui::size(px(1280.), px(1080.)));
+            // Obsidian is off by default; its page is listed once it is on.
+            shell.workspace.preferences.obsidian = true;
             shell.focus_active(w, cx);
         })
         .unwrap();
@@ -229,6 +231,7 @@ fn settings_replace_native_rail_and_tabs_and_return_to_the_same_session(cx: &mut
         "settings-nav-jira",
         "settings-nav-notes",
         "settings-nav-todos",
+        "settings-nav-obsidian",
         "settings-nav-archive",
         "settings-nav-worktrees",
         "settings-nav-vox",
@@ -616,6 +619,92 @@ fn disabling_notes_retains_its_document_view(cx: &mut TestAppContext) {
             shell.open_notes(w, cx);
             assert_eq!(shell.pages.active_app_view, Some(AppView::Notes));
             assert_eq!(shell.page_tabs.notes.as_ref().unwrap().entity_id(), page_id);
+        })
+        .unwrap();
+}
+
+/// Emits one Settings edit the way a page control does, from a fresh Settings view.
+fn edit_preferences(
+    window: gpui::WindowHandle<Shell>,
+    cx: &mut TestAppContext,
+    edit: impl FnOnce(&mut foundry_ui::preferences::Preferences),
+) {
+    let (settings, before) = window
+        .update(cx, |shell, w, cx| {
+            shell.open_settings(Section::Connectors, w, cx);
+            (
+                shell.pages.settings.clone().unwrap(),
+                shell.workspace.preferences.clone(),
+            )
+        })
+        .unwrap();
+    let mut after = before.clone();
+    edit(&mut after);
+    settings.update(cx, |_, cx| {
+        cx.emit(SettingsEvent::Changed {
+            before: Box::new(before),
+            after: Box::new(after),
+        });
+    });
+}
+
+#[gpui::test]
+fn disabling_obsidian_closes_its_tabs_and_stops_the_vault(cx: &mut TestAppContext) {
+    let (window, _, _) = window(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_path_buf();
+    let shows_obsidian = |shell: &Shell, cx: &App| {
+        shell.visible_tabs(cx).iter().any(|tab| match tab {
+            TitleTab::Workspace(tab) => shell.workspace.layout(*tab).leaf_ids().iter().any(|id| {
+                shell.workspace.app_panes.get(id).is_some_and(|pane| {
+                    pane.content == crate::workspace::AppPane::App(AppView::Obsidian)
+                })
+            }),
+            _ => false,
+        })
+    };
+
+    let vault = root.to_string_lossy().into_owned();
+    edit_preferences(window, cx, |prefs| {
+        prefs.obsidian = true;
+        prefs.obsidian_vault = Some(vault);
+    });
+    window
+        .update(cx, |shell, w, cx| {
+            assert_eq!(
+                crate::obsidian::vault(cx).read(cx).root(),
+                Some(root.as_path())
+            );
+            shell.open_obsidian(w, cx);
+            assert_eq!(shell.pages.active_app_view, Some(AppView::Obsidian));
+            assert!(shows_obsidian(shell, cx));
+        })
+        .unwrap();
+
+    edit_preferences(window, cx, |prefs| prefs.obsidian = false);
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(!shell.workspace.preferences.obsidian);
+            assert_eq!(
+                shell.workspace.preferences.obsidian_vault.as_deref(),
+                Some(root.to_string_lossy().as_ref()),
+                "turning the feature off keeps the chosen folder"
+            );
+            assert_ne!(shell.pages.active_app_view, Some(AppView::Obsidian));
+            assert!(!shows_obsidian(shell, cx));
+            assert!(crate::obsidian::vault(cx).read(cx).root().is_none());
+        })
+        .unwrap();
+
+    // Like Notes, turning it back on returns the same tab and folder.
+    edit_preferences(window, cx, |prefs| prefs.obsidian = true);
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(shows_obsidian(shell, cx));
+            assert_eq!(
+                crate::obsidian::vault(cx).read(cx).root(),
+                Some(root.as_path())
+            );
         })
         .unwrap();
 }

@@ -239,10 +239,21 @@ pub(crate) fn icon_action(
     enabled: bool,
 ) -> Stateful<Div> {
     let label = label.into();
-    action(id, label.clone(), enabled)
+    hinted_icon_action(id, label.clone(), enabled, label)
+}
+
+/// An icon action whose tooltip says more than its label, such as what would enable it.
+pub(crate) fn hinted_icon_action(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    enabled: bool,
+    hint: impl Into<SharedString>,
+) -> Stateful<Div> {
+    let hint = hint.into();
+    action(id, label, enabled)
         .size(px(CONTROL_HEIGHT))
         .px_0()
-        .tooltip(move |_, cx| cx.new(|_| super::Tooltip(label.clone())).into())
+        .tooltip(move |_, cx| cx.new(|_| super::Tooltip(hint.clone())).into())
 }
 
 pub(crate) fn primary(

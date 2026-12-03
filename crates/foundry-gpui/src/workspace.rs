@@ -56,6 +56,7 @@ pub(crate) enum AppView {
     Notes,
     Automations,
     Todos,
+    Obsidian,
 }
 impl AppView {
     pub fn label(self) -> &'static str {
@@ -65,6 +66,7 @@ impl AppView {
             Self::Notes => "Notes",
             Self::Automations => "Automations",
             Self::Todos => "To-dos",
+            Self::Obsidian => "Obsidian",
         }
     }
 }
@@ -76,16 +78,18 @@ pub(crate) enum SidebarNavigation {
     Codebase,
     Connector(Connector),
     Notes,
+    Obsidian,
     Automations,
     Todos,
 }
 impl SidebarNavigation {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Codebase,
         Self::Connector(Connector::Github),
         Self::Connector(Connector::Gitlab),
         Self::Connector(Connector::Jira),
         Self::Notes,
+        Self::Obsidian,
         Self::Automations,
         Self::Todos,
     ];
@@ -94,6 +98,7 @@ impl SidebarNavigation {
             Self::Connector(provider) => provider.id(),
             Self::Codebase => "codebase",
             Self::Notes => "notes",
+            Self::Obsidian => "obsidian",
             Self::Automations => "automations",
             Self::Todos => "todos",
         }
@@ -106,6 +111,7 @@ impl SidebarNavigation {
             Self::Connector(provider) => provider.label(),
             Self::Codebase => "Codebase",
             Self::Notes => "Notes",
+            Self::Obsidian => "Obsidian",
             Self::Automations => "Automations",
             Self::Todos => "To-dos",
         }
@@ -114,7 +120,8 @@ impl SidebarNavigation {
         match self {
             Self::Connector(provider) => provider.icon(),
             Self::Codebase => "network",
-            Self::Notes => "note",
+            // No book glyph is bundled; Notes' mark is the closest.
+            Self::Notes | Self::Obsidian => "note",
             Self::Automations => "zap",
             Self::Todos => "check-circle",
         }
@@ -268,6 +275,7 @@ pub(crate) struct Workspace {
     /// Sidebar visibility only; connector enablement, polling and tabs are independent.
     pub sidebar_hidden_connectors: HashSet<String>,
     pub sidebar_notes_visible: bool,
+    pub sidebar_obsidian_visible: bool,
     pub sidebar_automations_visible: bool,
     pub sidebar_todos_visible: bool,
     /// Show qualifying running and unseen finished sessions in the project rail.
@@ -447,6 +455,7 @@ impl Default for Workspace {
                 .collect(),
             sidebar_hidden_connectors: HashSet::new(),
             sidebar_notes_visible: true,
+            sidebar_obsidian_visible: true,
             sidebar_automations_visible: true,
             sidebar_todos_visible: true,
             sidebar_activity_visible: true,

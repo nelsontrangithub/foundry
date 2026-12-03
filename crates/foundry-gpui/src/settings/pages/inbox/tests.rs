@@ -243,6 +243,7 @@ fn disabled_plugins_hide_links_navigation_and_search_and_cannot_reopen(cx: &mut 
             view.update(cx, |prefs| {
                 prefs.notes = false;
                 prefs.todos = false;
+                prefs.obsidian = false;
             });
             for section in [
                 Section::Github,
@@ -250,6 +251,7 @@ fn disabled_plugins_hide_links_navigation_and_search_and_cannot_reopen(cx: &mut 
                 Section::Jira,
                 Section::Notes,
                 Section::Todos,
+                Section::Obsidian,
             ] {
                 assert!(!view.visible_sections().contains(&section));
                 view.search_query = section.label().into();
@@ -270,6 +272,7 @@ fn disabled_plugins_hide_links_navigation_and_search_and_cannot_reopen(cx: &mut 
         "open-jira-settings",
         "open-notes-settings",
         "open-todos-settings",
+        "open-obsidian-settings",
     ] {
         assert!(visual.debug_bounds(selector).is_none());
     }
@@ -278,14 +281,24 @@ fn disabled_plugins_hide_links_navigation_and_search_and_cannot_reopen(cx: &mut 
             let mut context = view.ctx.clone();
             context.inbox_connectors.set("github", true).unwrap();
             view.set_context(context, cx);
-            view.update(cx, |prefs| prefs.notes = true);
+            view.update(cx, |prefs| {
+                prefs.notes = true;
+                prefs.obsidian = true;
+            });
             assert!(view.visible_sections().contains(&Section::Github));
             assert!(view.visible_sections().contains(&Section::Notes));
+            assert!(view.visible_sections().contains(&Section::Obsidian));
             view.search_query = "notes".into();
             assert!(
                 view.search_results()
                     .iter()
                     .any(|result| result.section == Section::Notes)
+            );
+            view.search_query = "obsidian".into();
+            assert!(
+                view.search_results()
+                    .iter()
+                    .any(|result| result.section == Section::Obsidian)
             );
             cx.notify();
         })
@@ -293,4 +306,5 @@ fn disabled_plugins_hide_links_navigation_and_search_and_cannot_reopen(cx: &mut 
     visual.run_until_parked();
     assert!(visual.debug_bounds("open-github-settings").is_some());
     assert!(visual.debug_bounds("open-notes-settings").is_some());
+    assert!(visual.debug_bounds("open-obsidian-settings").is_some());
 }

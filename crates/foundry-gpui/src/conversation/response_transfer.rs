@@ -1,5 +1,17 @@
-//! Sending a response to another session or target.
+//! Sending a response to another session or target, or saving it to an Obsidian note.
 use super::*;
+use crate::obsidian::{CHOOSE_NOTE, DAILY_NOTE, NotePickerEvent, SaveMenu, VaultNotePicker};
+
+const NO_VAULT: &str = "No Obsidian vault is ready.";
+
+/// Save to Obsidian, open at one reply: the reply to save and where its menu shows.
+pub(super) struct ObsidianSave {
+    turn: usize,
+    text: String,
+    anchor: AnchorSlot,
+    pub(super) surface: SaveMenu,
+    _events: Subscription,
+}
 
 impl Conversation {
     pub(crate) fn install_transfer(
@@ -65,7 +77,13 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.user_read_only() && !matches!(request, ResponseRequest::SaveNote { .. }) {
+        // Saving elsewhere leaves the session as it is, so a read-only history allows it.
+        if self.user_read_only()
+            && !matches!(
+                request,
+                ResponseRequest::SaveNote { .. } | ResponseRequest::SaveObsidian { .. }
+            )
+        {
             return;
         }
         if self.history_partial && !matches!(request, ResponseRequest::QuoteSelection { .. }) {
@@ -121,6 +139,9 @@ impl Conversation {
                 })
                 .detach();
             }
+            ResponseRequest::SaveObsidian { turn, text, anchor } => {
+                self.open_obsidian_save(*turn, text.clone(), anchor.clone(), window, cx)
+            }
             ResponseRequest::Target { turn, kind, anchor } => {
                 if self
                     .response_request
@@ -135,6 +156,7 @@ impl Conversation {
                 let anchor = anchor.clone();
                 self.menu = None;
                 self.git_picker = None;
+                self.obsidian_save = None;
                 self.response_request = Some((turn, kind, token));
                 self.transcript.update(cx, |view, cx| {
                     view.target_action = Some((turn, kind));
@@ -177,5 +199,158 @@ impl Conversation {
         };
         self.close_response_menu(cx);
         cx.emit(transfer);
+    }
+    /// Save to Obsidian's button opens where to save, at the button. Pressed again, it closes.
+    fn open_obsidian_save(
+        &mut self,
+        turn: usize,
+        text: String,
+        anchor: AnchorSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .obsidian_save
+            .as_ref()
+            .is_some_and(|open| open.turn == turn)
+        {
+            self.close_obsidian_save(window, cx);
+            return;
+        }
+        // Another menu gives way at once rather than overlapping this one.
+        if self.response_menu.is_some() || self.response_request.is_some() {
+            self.close_response_menu(cx);
+        }
+        self.menu = None;
+        self.git_picker = None;
+        let menu = SaveMenu::destinations(window, cx);
+        let events =
+            cx.subscribe_in(
+                &menu,
+                window,
+                |this, _, event: &MenuEvent, window, cx| match event {
+                    MenuEvent::Picked(id, _) if id.as_ref() == CHOOSE_NOTE => {
+                        this.choose_obsidian_note(window, cx)
+                    }
+                    MenuEvent::Picked(id, _) if id.as_ref() == DAILY_NOTE => {
+                        this.save_obsidian_today(window, cx)
+                    }
+                    _ => this.close_obsidian_save(window, cx),
+                },
+            );
+        self.obsidian_save = Some(ObsidianSave {
+            turn,
+            text,
+            anchor,
+            surface: SaveMenu::Destinations(menu),
+            _events: events,
+        });
+        cx.notify();
+    }
+    /// "Choose note…" swaps the menu for the note picker at the same button.
+    fn choose_obsidian_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = crate::obsidian::vault(cx).read(cx).index() else {
+            self.fail_obsidian_save(NO_VAULT.into(), window, cx);
+            return;
+        };
+        let Some(open) = self.obsidian_save.as_mut() else {
+            return;
+        };
+        let picker = cx.new(|cx| VaultNotePicker::new(index, cx));
+        open._events = cx.subscribe_in(
+            &picker,
+            window,
+            |this, _, event: &NotePickerEvent, window, cx| match event {
+                NotePickerEvent::NotePicked(relative) => {
+                    this.save_obsidian_note(relative.clone(), window, cx)
+                }
+                NotePickerEvent::PickerDismissed => this.close_obsidian_save(window, cx),
+            },
+        );
+        window.focus(&picker.read(cx).search_focus(cx), cx);
+        open.surface = SaveMenu::Notes(picker);
+        cx.notify();
+    }
+    /// Append the reply to the picked note off the main thread. The vault is read here, at
+    /// the pick: it may have changed or gone while the picker was open.
+    fn save_obsidian_note(
+        &mut self,
+        relative: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vault = crate::obsidian::vault(cx).read(cx);
+        let root = match (vault.root(), vault.index()) {
+            (Some(root), Some(index)) if index.note(&relative).is_some() => root.to_path_buf(),
+            (Some(_), Some(_)) => {
+                let error = format!("{relative} is no longer in the vault.");
+                self.fail_obsidian_save(error, window, cx);
+                return;
+            }
+            _ => {
+                self.fail_obsidian_save(NO_VAULT.into(), window, cx);
+                return;
+            }
+        };
+        let Some(ObsidianSave { turn, text, .. }) = self.obsidian_save.take() else {
+            return;
+        };
+        window.focus(&self.input.focus_handle(cx), cx);
+        let title = self.display_title();
+        self.transcript
+            .update(cx, |view, cx| view.obsidian_saving(turn, cx));
+        let work = cx.background_executor().spawn(async move {
+            crate::obsidian::save_reply(&root, &relative, &text, &title, chrono::Local::now())
+        });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.transcript
+                    .update(cx, |view, cx| view.obsidian_result(turn, result, cx))
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    /// "Today's daily note" appends the reply through Obsidian, which creates today's note
+    /// when it is missing. The append is a write, so it runs detached.
+    fn save_obsidian_today(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ObsidianSave { turn, text, .. }) = self.obsidian_save.take() else {
+            return;
+        };
+        window.focus(&self.input.focus_handle(cx), cx);
+        let title = self.display_title();
+        self.transcript
+            .update(cx, |view, cx| view.obsidian_saving(turn, cx));
+        let work = crate::obsidian::save_reply_to_today(&text, &title, chrono::Local::now(), cx);
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.transcript
+                    .update(cx, |view, cx| view.obsidian_result(turn, result, cx))
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn fail_obsidian_save(&mut self, error: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.obsidian_save.take() else {
+            return;
+        };
+        window.focus(&self.input.focus_handle(cx), cx);
+        self.transcript.update(cx, |view, cx| {
+            view.obsidian_result(open.turn, Err(error), cx)
+        });
+        cx.notify();
+    }
+    fn close_obsidian_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.obsidian_save.take().is_some() {
+            window.focus(&self.input.focus_handle(cx), cx);
+            cx.notify();
+        }
+    }
+    pub(super) fn obsidian_popover(&self, cx: &gpui::App) -> Option<crate::popover::Popover> {
+        let open = self.obsidian_save.as_ref()?;
+        Some(open.surface.popover(open.anchor.clone(), cx))
     }
 }

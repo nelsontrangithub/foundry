@@ -206,6 +206,7 @@ impl Conversation {
                         this.input
                             .update(cx, |input, cx| input.set_text(edit.prompt.clone(), cx));
                         this.attachments = edit.attachments.clone();
+                        this.remeasure_attachments(cx);
                         this.editing_last_turn.prepared = Some(Arc::new(edit));
                         this.status = "Editing last message — send to replace its turn".into();
                     }

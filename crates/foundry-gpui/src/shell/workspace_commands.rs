@@ -64,6 +64,9 @@ impl Shell {
             }
             AppPane::App(AppView::Notes) => json!({"kind":"notes","title":self.pane_title(id,cx)}),
             AppPane::App(AppView::Todos) => json!({"kind":"todos","title":self.pane_title(id,cx)}),
+            AppPane::App(AppView::Obsidian) => {
+                json!({"kind":"obsidian","title":self.pane_title(id,cx)})
+            }
             AppPane::App(AppView::Automations) => {
                 json!({"kind":"automations","title":self.pane_title(id,cx)})
             }
@@ -739,6 +742,12 @@ impl Shell {
                 }
                 Some(AppPane::App(AppView::Todos))
             }
+            "obsidian" => {
+                if !self.workspace.preferences.obsidian {
+                    return Err("Obsidian is disabled".into());
+                }
+                Some(AppPane::App(AppView::Obsidian))
+            }
             "automations" => Some(AppPane::App(AppView::Automations)),
             _ => return Err("Unknown workspace pane kind".into()),
         })
@@ -1203,6 +1212,60 @@ mod tests {
                         )
                         .is_err()
                 );
+            })
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_obsidian_pane_is_refused_while_the_feature_is_off(cx: &mut TestAppContext) {
+        let (window, _, caller) = super::super::tests::window(cx);
+        window
+            .update(cx, |shell, window, cx| {
+                shell.sessions[&caller]
+                    .update(cx, |session, cx| session.enable_mode("operator", cx));
+                shell.open(caller, window, cx);
+                let project = shell.workspace.project.clone();
+                let open = json!({"kind":"obsidian"});
+                assert!(foundry_core::bot::api::validate("workspace.open", &open).is_ok());
+                assert_eq!(
+                    shell
+                        .app_workspace_action(caller, &project, "workspace.open", &open, window, cx)
+                        .unwrap_err(),
+                    "Obsidian is disabled"
+                );
+                let obsidian = AppPane::App(AppView::Obsidian);
+                assert!(
+                    !shell
+                        .workspace
+                        .app_panes
+                        .values()
+                        .any(|pane| pane.content == obsidian)
+                );
+
+                shell.workspace.preferences.obsidian = true;
+                let pane = shell
+                    .app_workspace_action(caller, &project, "workspace.open", &open, window, cx)
+                    .unwrap()["paneId"]
+                    .as_i64()
+                    .unwrap();
+                assert_eq!(shell.workspace.app_panes[&pane].content, obsidian);
+                let listed = shell
+                    .app_workspace_action(
+                        caller,
+                        &project,
+                        "workspace.list",
+                        &json!({}),
+                        window,
+                        cx,
+                    )
+                    .unwrap();
+                assert!(listed["tabs"].as_array().unwrap().iter().any(|tab| {
+                    tab["panes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["paneId"] == pane && entry["kind"] == "obsidian")
+                }));
             })
             .unwrap();
     }

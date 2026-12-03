@@ -614,6 +614,7 @@ impl TranscriptView {
             && self.pending.is_empty()
             && self.saved_draft.is_none()
             && self.note_pending.is_empty()
+            && self.obsidian_pending.is_empty()
             && self.target_action.is_none()
     }
 

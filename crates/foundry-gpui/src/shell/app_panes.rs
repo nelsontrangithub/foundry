@@ -134,6 +134,7 @@ impl Shell {
                     self.pages.connector_pages.contains_key(provider)
                 }
                 Some(AppPane::App(AppView::Todos)) => self.page_tabs.todos_page.is_some(),
+                Some(AppPane::App(AppView::Obsidian)) => self.page_tabs.obsidian.is_some(),
                 Some(AppPane::App(AppView::Automations)) => self.pages.automations.is_some(),
                 Some(AppPane::Terminal { id, .. }) => self.pages.terminal_tabs.contains_key(id),
                 Some(AppPane::Search) => {
@@ -178,6 +179,10 @@ impl Shell {
         }
         if let Some(view) = &self.page_tabs.notes {
             let active = visible(&AppPane::App(AppView::Notes));
+            view.update(cx, |view, cx| view.set_active(active, cx));
+        }
+        if let Some(view) = &self.page_tabs.obsidian {
+            let active = visible(&AppPane::App(AppView::Obsidian));
             view.update(cx, |view, cx| view.set_active(active, cx));
         }
         self.sync_search_visibility(visible(&AppPane::Search), cx);
@@ -453,6 +458,7 @@ impl Shell {
             Some(AppPane::App(AppView::Notes) | AppPane::Note(_)) => "note",
             Some(AppPane::App(AppView::Automations)) => "zap",
             Some(AppPane::App(AppView::Todos)) => "check-circle",
+            Some(AppPane::App(AppView::Obsidian)) => SidebarNavigation::Obsidian.icon(),
             Some(AppPane::Bot(_)) => "bot",
             Some(AppPane::BotDocument { .. } | AppPane::Review) => "file",
             Some(AppPane::Terminal { .. }) => "terminal",
@@ -489,6 +495,7 @@ impl Shell {
             }
             AppPane::App(AppView::Notes) | AppPane::Note(_) => self.workspace.preferences.notes,
             AppPane::App(AppView::Todos) => self.workspace.preferences.todos,
+            AppPane::App(AppView::Obsidian) => self.workspace.preferences.obsidian,
             AppPane::App(AppView::Connector(provider)) => {
                 self.enabled_connectors(cx).contains(provider)
             }
@@ -636,6 +643,7 @@ impl Shell {
                 .clone()
                 .into_any_element(),
             AppPane::App(AppView::Todos) => self.page_tabs.todos_page.clone()?.into_any_element(),
+            AppPane::App(AppView::Obsidian) => self.page_tabs.obsidian.clone()?.into_any_element(),
             AppPane::App(AppView::Automations) => {
                 self.pages.automations.clone()?.into_any_element()
             }
@@ -694,6 +702,11 @@ impl Shell {
             }
             AppPane::App(AppView::Notes) => {
                 if let Some(view) = &self.page_tabs.notes {
+                    view.update(cx, |view, cx| view.set_pane_width(width, cx));
+                }
+            }
+            AppPane::App(AppView::Obsidian) => {
+                if let Some(view) = &self.page_tabs.obsidian {
                     view.update(cx, |view, cx| view.set_pane_width(width, cx));
                 }
             }
@@ -855,7 +868,52 @@ impl Shell {
             cx.notify();
             return false;
         }
+        // Closing the vault page with unsaved edits starts their save and waits for it, as
+        // Notes does; the caller may queue the close to run again once it lands. A failed
+        // save or an orphaned draft keeps the pane, with the page saying why.
+        if self.is_obsidian_pane(id)
+            && let Some(obsidian) = self.page_tabs.obsidian.clone()
+        {
+            // A new request replaces one still waiting.
+            self.pages.obsidian_close = None;
+            if !obsidian.update(cx, |obsidian, cx| obsidian.prepare_close(cx)) {
+                if !obsidian.read(cx).close_pending() {
+                    self.error = Some(
+                        "The note still has unsaved changes. Check its save status before closing."
+                            .into(),
+                    );
+                }
+                cx.notify();
+                return false;
+            }
+        }
         true
+    }
+
+    fn is_obsidian_pane(&self, id: i64) -> bool {
+        self.workspace
+            .app_panes
+            .get(&id)
+            .is_some_and(|pane| pane.content == AppPane::App(AppView::Obsidian))
+    }
+
+    /// After `prepare_app_pane_close(id)` refused: when it was the vault page waiting on its
+    /// draft's save, run `close` again once that save lands.
+    pub(super) fn close_after_save(
+        &mut self,
+        id: i64,
+        close: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &App,
+    ) {
+        if self.is_obsidian_pane(id)
+            && self
+                .page_tabs
+                .obsidian
+                .as_ref()
+                .is_some_and(|page| page.read(cx).close_pending())
+        {
+            self.pages.obsidian_close = Some(Box::new(close));
+        }
     }
 
     pub(super) fn release_app_pane(&mut self, id: i64, cx: &mut Context<Self>) {

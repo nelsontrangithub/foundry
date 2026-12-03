@@ -1,5 +1,22 @@
 use super::*;
 use gpui::{TestAppContext, WindowHandle};
+
+#[test]
+fn chip_notice_marks_only_oversized_text() {
+    let cap = composer::MAX_TEXT_ATTACHMENT_BYTES as u64;
+    assert_eq!(chip_notice(0, false), None);
+    assert_eq!(chip_notice(cap, false), None);
+    assert_eq!(
+        chip_notice(cap + 1, false),
+        Some("over 128 KB: the agent gets its path only")
+    );
+    assert_eq!(
+        chip_notice(cap + 1, true),
+        None,
+        "images are never read as text"
+    );
+}
+
 fn window(cx: &mut TestAppContext) -> WindowHandle<Completion> {
     let window = cx.update(|cx| {
         input::bind(cx);
@@ -201,6 +218,117 @@ fn mention_accept_replaces_only_the_caret_token_and_escape_dismisses(cx: &mut Te
         .update(cx, |v, _, cx| {
             assert_eq!(v.input.read(cx).content, "@my");
             assert!(v.token.is_none());
+        })
+        .unwrap();
+}
+/// A literal vault index rooted at `/vault`, as a scan leaves it.
+fn vault_index(notes: &[(&str, u64)]) -> Arc<foundry_core::obsidian::VaultIndex> {
+    Arc::new(foundry_core::obsidian::VaultIndex::new(
+        "/vault".into(),
+        notes
+            .iter()
+            .map(|(relative, bytes)| foundry_core::obsidian::VaultNote {
+                relative: (*relative).into(),
+                name: relative
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .trim_end_matches(".md")
+                    .into(),
+                bytes: *bytes,
+            })
+            .collect(),
+        Vec::new(),
+        Vec::new(),
+        false,
+    ))
+}
+#[gpui::test]
+fn vault_mention_attaches_the_note_and_removes_the_token(cx: &mut TestAppContext) {
+    let window = window(cx);
+    let picked = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let record = picked.clone();
+    let completion = window.root(cx).unwrap();
+    let _picks = cx.update(|cx| {
+        cx.subscribe(&completion, move |_, event: &AttachPicked, _| {
+            record.borrow_mut().push(event.0.clone())
+        })
+    });
+    window
+        .update(cx, |v, _, cx| {
+            v.set_vault(Some(vault_index(&[("Idea.md", 12)])), cx);
+            v.input.update(cx, |i, cx| i.set_text("@ide".into(), cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.simulate_keystrokes(window.into(), "tab");
+    cx.run_until_parked();
+    assert_eq!(
+        *picked.borrow(),
+        [std::path::PathBuf::from("/vault/Idea.md")]
+    );
+    window
+        .update(cx, |v, w, cx| {
+            assert!(!v.input.read(cx).content.contains("@ide"));
+            assert!(v.token.is_none());
+            assert!(v.input.focus_handle(cx).is_focused(w));
+        })
+        .unwrap();
+}
+#[gpui::test]
+fn vault_section_is_absent_without_a_vault(cx: &mut TestAppContext) {
+    let window = window(cx);
+    let attachable = |v: &Completion| {
+        v.choices
+            .iter()
+            .filter(|choice| choice.attach.is_some())
+            .map(|choice| (choice.label.clone(), choice.detail.clone()))
+            .collect::<Vec<_>>()
+    };
+    window
+        .update(cx, |v, _, cx| {
+            v.files = vec![ProjectFile {
+                name: "idea.rs".into(),
+                relative: "src/idea.rs".into(),
+                path: "/repo/src/idea.rs".into(),
+            }];
+            v.input.update(cx, |i, cx| i.set_text("@ide".into(), cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |v, _, cx| {
+            assert_eq!(v.choices.len(), 1);
+            assert!(attachable(v).is_empty());
+            let big = composer::MAX_TEXT_ATTACHMENT_BYTES as u64 + 1;
+            v.set_vault(
+                Some(vault_index(&[("Idea.md", 12), ("Ideas/Big idea.md", big)])),
+                cx,
+            );
+            // Vault rows follow the project files, with their folder and size notice.
+            assert_eq!(v.choices[0].label, "idea.rs");
+            assert!(v.choices[0].attach.is_none());
+            let mut rows = attachable(v);
+            rows.sort();
+            assert_eq!(
+                rows,
+                [
+                    (
+                        "Big idea".to_owned(),
+                        "Obsidian · Ideas · over 128 KB: the agent gets its path only".to_owned()
+                    ),
+                    ("Idea".to_owned(), "Obsidian".to_owned()),
+                ]
+            );
+            assert!(
+                v.choices[1..]
+                    .iter()
+                    .all(|choice| choice.file && choice.attach.is_some())
+            );
+            // Turning the feature off removes the section while the popover is open.
+            v.set_vault(None, cx);
+            assert!(attachable(v).is_empty());
+            assert_eq!(v.choices.len(), 1);
         })
         .unwrap();
 }

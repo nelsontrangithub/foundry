@@ -60,6 +60,15 @@ impl CheckoutCatalog {
         checkout
     }
 
+    /// Checkouts some owner still holds.
+    #[cfg(test)]
+    pub(crate) fn live_checkouts(&self) -> usize {
+        self.checkouts
+            .values()
+            .filter(|checkout| checkout.upgrade().is_some())
+            .count()
+    }
+
     fn retain(&mut self, path: &str, checkout: Entity<Checkout>, bytes: usize) {
         let key = path_key(path);
         if bytes > RETAINED_BYTES {

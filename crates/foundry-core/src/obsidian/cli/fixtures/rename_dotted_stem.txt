@@ -1,0 +1,1 @@
+Renamed: Projects/Idea.md -> Projects/Idea.v2

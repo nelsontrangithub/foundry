@@ -18,6 +18,7 @@ impl Shell {
         match self.pages.active_app_view? {
             app_views::AppView::Connector(provider) => Some(SidebarNavigation::Connector(provider)),
             app_views::AppView::Notes => Some(SidebarNavigation::Notes),
+            app_views::AppView::Obsidian => Some(SidebarNavigation::Obsidian),
             app_views::AppView::Automations => Some(SidebarNavigation::Automations),
             app_views::AppView::Todos => Some(SidebarNavigation::Todos),
             app_views::AppView::Inbox => None,
@@ -37,6 +38,7 @@ impl Shell {
         match item {
             SidebarNavigation::Connector(provider) => self.open_connector(provider, window, cx),
             SidebarNavigation::Notes => self.open_notes(window, cx),
+            SidebarNavigation::Obsidian => self.open_obsidian(window, cx),
             SidebarNavigation::Codebase => self.open_codebase(window, cx),
             SidebarNavigation::Automations => self.open_automations(window, cx),
             SidebarNavigation::Todos => self.open_todos(window, cx),
@@ -68,6 +70,9 @@ impl Shell {
                 SidebarNavigation::Notes => {
                     self.workspace.preferences.notes && self.workspace.sidebar_notes_visible
                 }
+                SidebarNavigation::Obsidian => {
+                    self.workspace.preferences.obsidian && self.workspace.sidebar_obsidian_visible
+                }
                 SidebarNavigation::Automations => self.workspace.sidebar_automations_visible,
                 SidebarNavigation::Codebase => true,
                 SidebarNavigation::Todos => {
@@ -89,6 +94,7 @@ impl Shell {
                         .sidebar_hidden_connectors
                         .contains(provider.id()),
                     SidebarNavigation::Notes => self.workspace.sidebar_notes_visible,
+                    SidebarNavigation::Obsidian => self.workspace.sidebar_obsidian_visible,
                     SidebarNavigation::Automations => self.workspace.sidebar_automations_visible,
                     SidebarNavigation::Codebase => true,
                     SidebarNavigation::Todos => self.workspace.sidebar_todos_visible,
@@ -99,6 +105,7 @@ impl Shell {
                     .reorderable()
                     .disabled(match item {
                         SidebarNavigation::Notes => !self.workspace.preferences.notes,
+                        SidebarNavigation::Obsidian => !self.workspace.preferences.obsidian,
                         SidebarNavigation::Todos => !self.workspace.preferences.todos,
                         _ => false,
                     })
@@ -178,6 +185,9 @@ impl Shell {
             let value = match action {
                 "sidebar-notes" if self.workspace.preferences.notes => {
                     &mut self.workspace.sidebar_notes_visible
+                }
+                "sidebar-obsidian" if self.workspace.preferences.obsidian => {
+                    &mut self.workspace.sidebar_obsidian_visible
                 }
                 "sidebar-automations" => &mut self.workspace.sidebar_automations_visible,
                 "sidebar-todos" => &mut self.workspace.sidebar_todos_visible,

@@ -30,6 +30,12 @@ pub(crate) enum Request {
         text: String,
         selection: bool,
     },
+    /// Save to Obsidian: its menu opens at `anchor`, the button.
+    SaveObsidian {
+        turn: usize,
+        text: String,
+        anchor: AnchorSlot,
+    },
     Target {
         turn: usize,
         kind: TransferKind,

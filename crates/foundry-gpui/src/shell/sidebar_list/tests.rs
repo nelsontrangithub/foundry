@@ -158,6 +158,75 @@ fn sidebar_visibility_switches_stay_open_preserve_notes_and_survive_restart(
         .unwrap();
 }
 #[gpui::test]
+fn obsidian_sidebar_entry_follows_its_preference(cx: &mut TestAppContext) {
+    let (window, _, _) = super::super::tests::window(cx);
+    window
+        .update(cx, |shell, w, cx| {
+            let option_disabled = |shell: &Shell, cx: &App| {
+                shell
+                    .sidebar_options_menu_items(cx)
+                    .into_iter()
+                    .find_map(|item| match item {
+                        MenuItem::Action(action) if action.id == "sidebar-obsidian" => {
+                            Some(action.disabled)
+                        }
+                        _ => None,
+                    })
+            };
+            // Off by default: no shortcut, and its option can't be switched.
+            assert!(!shell.workspace.preferences.obsidian);
+            assert!(
+                !shell
+                    .visible_sidebar_navigation(cx)
+                    .contains(&SidebarNavigation::Obsidian)
+            );
+            assert_eq!(option_disabled(shell, cx), Some(true));
+            shell.change_sidebar_option("sidebar-obsidian", cx);
+            assert!(shell.workspace.sidebar_obsidian_visible);
+            shell.open_sidebar_destination(SidebarNavigation::Obsidian, w, cx);
+            assert!(
+                shell.pages.settings.is_some(),
+                "a disabled feature opens Settings"
+            );
+            assert!(shell.page_tabs.obsidian.is_none());
+            shell.close_settings(w, cx);
+
+            shell.workspace.preferences.obsidian = true;
+            assert!(
+                shell
+                    .visible_sidebar_navigation(cx)
+                    .contains(&SidebarNavigation::Obsidian)
+            );
+            assert_eq!(option_disabled(shell, cx), Some(false));
+            shell.open_sidebar_destination(SidebarNavigation::Obsidian, w, cx);
+            assert_eq!(
+                shell.pages.active_app_view,
+                Some(app_views::AppView::Obsidian)
+            );
+            assert!(shell.page_tabs.obsidian.is_some());
+            assert_eq!(
+                shell.selected_sidebar_destination(),
+                Some(SidebarNavigation::Obsidian)
+            );
+
+            // Hiding the shortcut keeps the feature and its page.
+            shell.change_sidebar_option("sidebar-obsidian", cx);
+            assert!(!shell.workspace.sidebar_obsidian_visible);
+            assert!(shell.workspace.preferences.obsidian);
+            assert!(
+                !shell
+                    .visible_sidebar_navigation(cx)
+                    .contains(&SidebarNavigation::Obsidian)
+            );
+            let saved = shell.latest_window_layout(cx);
+            let restored = Workspace::restore(Some(&saved), &[], "/work/foundry");
+            assert!(!restored.sidebar_obsidian_visible);
+            assert!(restored.preferences.obsidian);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn sidebar_grip_drag_reorders_without_toggling_and_preserves_connector_tabs(
     cx: &mut TestAppContext,
 ) {
@@ -232,6 +301,7 @@ fn sidebar_grip_drag_reorders_without_toggling_and_preserves_connector_tabs(
                     "gitlab",
                     "jira",
                     "notes",
+                    "obsidian",
                     "todos"
                 ]
             );
@@ -278,6 +348,7 @@ fn sidebar_grip_drag_reorders_without_toggling_and_preserves_connector_tabs(
                     "gitlab",
                     "jira",
                     "notes",
+                    "obsidian",
                     "todos"
                 ]
             );
@@ -364,6 +435,7 @@ fn sidebar_grip_drag_reorders_without_toggling_and_preserves_connector_tabs(
                         "gitlab",
                         "jira",
                         "notes",
+                        "obsidian",
                         "todos"
                     ]
                 );

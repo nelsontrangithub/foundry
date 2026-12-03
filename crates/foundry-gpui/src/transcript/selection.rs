@@ -824,7 +824,7 @@ impl TranscriptView {
             .when_some(
                 self.note_feedback
                     .get(&turn)
-                    .and_then(|result| result.as_ref().err()),
+                    .and_then(|(_, result)| result.as_ref().err()),
                 |d, error| {
                     d.child(
                         div()

@@ -141,13 +141,22 @@ impl TranscriptView {
             return self.bot_actions(turn, output, cx);
         }
         let copied = self.copied_response.is_some_and(|(id, _)| id == turn);
-        let saved = self.note_feedback.get(&turn).is_some_and(|r| r.is_ok());
+        let saved = self
+            .note_feedback
+            .get(&turn)
+            .is_some_and(|(_, r)| r.is_ok());
         let pending = self.note_pending.contains(&turn);
+        let obsidian = self.obsidian_ready && !output.is_empty();
+        let obsidian_saved = self
+            .obsidian_feedback
+            .get(&turn)
+            .is_some_and(|(_, r)| r.is_ok());
         let info = self.turns.get(&turn).cloned().unwrap_or_default();
         let metrics = info.metrics.filter(|m| m.reported());
         // Reserve the full icon strip before the sibling clock is laid out.
         // Intrinsic flex measurement otherwise reports only its widest button.
         let strip_width = if output.is_empty() { 0. } else { 44. }
+            + if obsidian { 26. } else { 0. }
             + if self.side_question { 0. } else { 52. }
             + if metrics.is_some() { 29. } else { 0. };
         let mut actions = div()
@@ -201,6 +210,7 @@ impl TranscriptView {
                 .entry((turn, "note"))
                 .or_default()
                 .clone();
+            let vault_text = obsidian.then(|| output.clone());
             actions = actions.child(
                 response_actions::button(
                     turn,
@@ -232,6 +242,18 @@ impl TranscriptView {
                     }
                 })),
             );
+            if let Some(text) = vault_text {
+                let anchor = self
+                    .action_anchors
+                    .entry((turn, "obsidian"))
+                    .or_default()
+                    .clone();
+                actions = actions.child(self.obsidian_button(turn, text, anchor, cx).on_hover(
+                    cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.action_hover(turn, "obsidian", *hovered, cx)
+                    }),
+                ));
+            }
         }
         for (action, label, glyph, kind) in [
             (
@@ -303,7 +325,7 @@ impl TranscriptView {
                         .child(foundry_core::response::local_clock(time)),
                 )
             });
-        if let Some(Err(error)) = self.note_feedback.get(&turn) {
+        if let Some((_, Err(error))) = self.note_feedback.get(&turn) {
             row = row.child(
                 div()
                     .id(("note-save-error", turn))
@@ -312,6 +334,7 @@ impl TranscriptView {
                     .child(format!("Could not save note. {error}")),
             );
         }
+        row = row.children(self.obsidian_error(turn));
         if let Some((hover_turn, action)) = self.hovered_action
             && hover_turn == turn
         {
@@ -321,6 +344,11 @@ impl TranscriptView {
                     "Saved to Notes"
                 } else {
                     "Save as note"
+                }),
+                "obsidian" => Some(if obsidian_saved {
+                    "Saved to Obsidian"
+                } else {
+                    "Save to Obsidian"
                 }),
                 "handoff" => Some("Handoff"),
                 "opinion" => Some("Second opinion"),
@@ -333,5 +361,61 @@ impl TranscriptView {
             });
         }
         row.into_any_element()
+    }
+    /// Save to Obsidian, right after "Save as note" in both response bars. It opens its
+    /// menu at `anchor`; a press while this reply is being written does nothing.
+    pub(super) fn obsidian_button(
+        &self,
+        turn: usize,
+        output: String,
+        anchor: AnchorSlot,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let saved = self
+            .obsidian_feedback
+            .get(&turn)
+            .is_some_and(|(_, r)| r.is_ok());
+        let pending = self.obsidian_pending.contains(&turn);
+        response_actions::button(
+            turn,
+            if self.bot {
+                "bot-obsidian-response"
+            } else {
+                "response-obsidian"
+            },
+            if saved {
+                "Saved to Obsidian"
+            } else if pending {
+                "Saving…"
+            } else {
+                "Save to Obsidian"
+            },
+            if saved { "check" } else { "external-link" },
+            false,
+        )
+        .debug_selector(move || format!("response-obsidian-{turn}"))
+        .when(pending, |d| d.opacity(0.4))
+        .child(anchor.probe())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if !this.obsidian_pending.contains(&turn) {
+                cx.emit(ResponseRequest::SaveObsidian {
+                    turn,
+                    text: output.clone(),
+                    anchor: anchor.clone(),
+                });
+            }
+        }))
+    }
+    pub(super) fn obsidian_error(&self, turn: usize) -> Option<gpui::Stateful<gpui::Div>> {
+        let Some((_, Err(error))) = self.obsidian_feedback.get(&turn) else {
+            return None;
+        };
+        Some(
+            div()
+                .id(("obsidian-save-error", turn))
+                .role(Role::Alert)
+                .text_size(px(11.))
+                .child(format!("Could not save to Obsidian. {error}")),
+        )
     }
 }

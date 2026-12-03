@@ -47,6 +47,9 @@ const SURFACES: &[(&str, Open)] = &[
     }),
     ("notes", |shell, window, cx| shell.open_notes(window, cx)),
     ("todos", |shell, window, cx| shell.open_todos(window, cx)),
+    ("obsidian", |shell, window, cx| {
+        shell.open_obsidian(window, cx)
+    }),
     ("inbox", |shell, window, cx| shell.open_inbox(window, cx)),
     ("automations", |shell, window, cx| {
         shell.open_automations(window, cx)
@@ -86,6 +89,8 @@ fn ui_parity_capture() {
     let project = fixture.path().join("foundry-ui-parity");
     let project = project.to_str().unwrap();
     init_project(project);
+    let vault = fixture.path().join("vault");
+    super::fluid_capture_tests::seed_vault(&vault);
     let store = Arc::new(Mutex::new(
         Store::test(std::path::Path::new(":memory:")).unwrap(),
     ));
@@ -144,14 +149,47 @@ fn ui_parity_capture() {
             // Git status arrives from a worker thread that parking does not await.
             std::thread::sleep(std::time::Duration::from_millis(400));
             cx.run_until_parked();
+            if *name == "obsidian" {
+                // The first window fixes the shared preferences, so enable it as Settings does.
+                cx.update_window(window.into(), |_, _, cx| {
+                    super::fluid_capture_tests::set_obsidian(cx, Some(&vault))
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
             window.update(&mut cx, open).unwrap();
             cx.run_until_parked();
+            if *name == "obsidian" {
+                // The scan runs on a worker thread; wait for its index, then show a note.
+                window
+                    .update(&mut cx, |_, _, cx| {
+                        crate::obsidian::vault(cx).update(cx, |vault, cx| vault.rescan(cx))
+                    })
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                cx.run_until_parked();
+                window
+                    .update(&mut cx, |shell, window, cx| {
+                        let page = shell.page_tabs.obsidian.clone().expect("the page is open");
+                        page.update(cx, |page, cx| page.select("Projects/Idea.md", window, cx));
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
             std::thread::sleep(std::time::Duration::from_millis(400));
             foundry_ui::clock::settle_headless_animations(window, &mut cx);
             cx.capture_screenshot(window.into())
                 .unwrap()
                 .save(output.join(format!("{theme}-{name}.png")))
                 .unwrap();
+            if *name == "obsidian" {
+                // The preferences are shared; later surfaces show the default sidebar.
+                cx.update_window(window.into(), |_, _, cx| {
+                    super::fluid_capture_tests::set_obsidian(cx, None)
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
             cx.update_window(window.into(), |_, window, _| window.remove_window())
                 .unwrap();
         }

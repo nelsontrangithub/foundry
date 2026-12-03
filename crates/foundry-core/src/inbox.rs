@@ -1,6 +1,5 @@
 //! Native Inbox services and their existing credential formats.
 mod avatar;
-mod bounded;
 pub(crate) mod connectors;
 pub use connectors::Connectors;
 mod notifications;
@@ -909,7 +908,7 @@ fn run_command(
         .env("GH_PAGER", "cat")
         .env("GIT_PAGER", "cat");
     crate::shell_env::apply_gui_env(&mut command);
-    let output = bounded::output(&mut command)?;
+    let output = crate::bounded::output(&mut command, "GitHub CLI", crate::bounded::Stdin::Null)?;
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();

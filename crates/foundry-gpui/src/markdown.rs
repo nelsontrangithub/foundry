@@ -466,6 +466,8 @@ fn inline_selected(
         let range = start..text.len();
         let color = if style.link.is_some() {
             foundry_ui::theme::accent_color()
+        } else if style.muted {
+            crate::controls::page::secondary_ink()
         } else if style.bold || style.italic || style.code {
             content(tone.strong())
         } else {
@@ -682,6 +684,8 @@ fn rich_inline(
                 };
                 let color = if style.link.is_some() {
                     foundry_ui::theme::accent_color()
+                } else if style.muted {
+                    crate::controls::page::secondary_ink()
                 } else if style.bold || style.italic {
                     content(tone.strong())
                 } else {
@@ -823,6 +827,8 @@ pub(crate) fn resolve_file_links(row: &mut MarkdownRow, base: &str) {
 fn open_link(url: &str, window: &mut Window, cx: &mut App) {
     if url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:") {
         cx.open_url(url);
+    } else if let Some(path) = url.strip_prefix("vault:") {
+        window.dispatch_action(Box::new(crate::file_link::OpenVaultLink(path.into())), cx);
     } else if !url.starts_with('#') && (!url.contains("://") || url.starts_with("file://")) {
         window.dispatch_action(Box::new(crate::file_link::OpenPath(url.into())), cx);
     }
