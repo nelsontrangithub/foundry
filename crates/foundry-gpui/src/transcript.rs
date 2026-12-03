@@ -401,6 +401,9 @@ impl PhaseLayout {
     }
 }
 
+/// Each reply's last save result, stamped from `feedback_generation` when it was shown.
+type Feedback = HashMap<usize, (u64, Result<(), String>)>;
+
 pub(crate) struct TranscriptView {
     selection: selection::Selection,
     selection_focus: Option<gpui::FocusHandle>,
@@ -477,7 +480,16 @@ pub(crate) struct TranscriptView {
     copied: Option<u64>,
     copied_response: Option<(usize, Instant)>,
     note_pending: HashSet<usize>,
-    note_feedback: HashMap<usize, Result<(), String>>,
+    /// Each reply's last Save as note result.
+    note_feedback: Feedback,
+    /// Save to Obsidian shows only while the feature is on and a vault index is loaded.
+    obsidian_ready: bool,
+    obsidian_pending: HashSet<usize>,
+    /// Each reply's last Save to Obsidian result.
+    obsidian_feedback: Feedback,
+    /// Bumped for every save result shown, so a success's timer clears only that result and
+    /// never a newer one on the same reply.
+    feedback_generation: u64,
     action_anchors: HashMap<(usize, &'static str), AnchorSlot>,
     hovered_action: Option<(usize, &'static str)>,
     pub(crate) target_action: Option<(usize, foundry_core::response::TransferKind)>,
@@ -728,22 +740,83 @@ impl TranscriptView {
     ) {
         self.note_pending.remove(&turn);
         let success = result.is_ok();
-        self.note_feedback.insert(turn, result);
+        let generation = self.stamp();
+        self.note_feedback.insert(turn, (generation, result));
         if success && self.selection_turn() == Some(turn) {
             self.selection.clear();
         }
         cx.notify();
         if success {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(2))
-                    .await;
-                let _ = this.update(cx, |this, cx| {
-                    this.note_feedback.remove(&turn);
+            Self::clear_success_later(turn, generation, |view| &mut view.note_feedback, cx);
+        }
+    }
+    fn stamp(&mut self) -> u64 {
+        self.feedback_generation += 1;
+        self.feedback_generation
+    }
+    /// Clear a success after two seconds, unless a later save of the same reply replaced it.
+    fn clear_success_later(
+        turn: usize,
+        generation: u64,
+        feedback: fn(&mut Self) -> &mut Feedback,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(2))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let feedback = feedback(this);
+                if feedback
+                    .get(&turn)
+                    .is_some_and(|(shown, _)| *shown == generation)
+                {
+                    feedback.remove(&turn);
                     cx.notify();
-                });
-            })
-            .detach();
+                }
+            });
+        })
+        .detach();
+    }
+    /// The Save as note result shown under `turn`'s reply.
+    #[cfg(test)]
+    pub(crate) fn note_shown(&self, turn: usize) -> Option<Result<(), String>> {
+        self.note_feedback
+            .get(&turn)
+            .map(|(_, result)| result.clone())
+    }
+    /// The Save to Obsidian result shown under `turn`'s reply.
+    #[cfg(test)]
+    pub(crate) fn obsidian_shown(&self, turn: usize) -> Option<Result<(), String>> {
+        self.obsidian_feedback
+            .get(&turn)
+            .map(|(_, result)| result.clone())
+    }
+    pub(crate) fn set_obsidian_ready(&mut self, ready: bool, cx: &mut Context<Self>) {
+        if self.obsidian_ready != ready {
+            self.obsidian_ready = ready;
+            cx.notify();
+        }
+    }
+    /// A note was picked for this turn's reply; its write is under way.
+    pub(crate) fn obsidian_saving(&mut self, turn: usize, cx: &mut Context<Self>) {
+        self.obsidian_pending.insert(turn);
+        self.obsidian_feedback.remove(&turn);
+        cx.notify();
+    }
+    pub(crate) fn obsidian_result(
+        &mut self,
+        turn: usize,
+        result: Result<(), String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.obsidian_pending.remove(&turn);
+        let success = result.is_ok();
+        let generation = self.stamp();
+        self.obsidian_feedback.insert(turn, (generation, result));
+        cx.notify();
+        if success {
+            Self::clear_success_later(turn, generation, |view| &mut view.obsidian_feedback, cx);
         }
     }
     fn footer_ix(&self) -> usize {
@@ -833,6 +906,10 @@ impl TranscriptView {
             copied_response: None,
             note_pending: HashSet::new(),
             note_feedback: HashMap::new(),
+            obsidian_ready: false,
+            obsidian_pending: HashSet::new(),
+            obsidian_feedback: HashMap::new(),
+            feedback_generation: 0,
             action_anchors: HashMap::new(),
             hovered_action: None,
             target_action: None,

@@ -201,6 +201,9 @@ pub(crate) struct Conversation {
     pub(crate) input: Entity<input::Input>,
     completion: Entity<crate::composer::composer_completion::Completion>,
     _completion_event: Subscription,
+    _attach_event: Subscription,
+    /// The vault's scans and the feature switch, which decide the composer's vault notes.
+    _vault_events: [Subscription; 2],
     _command_removal: Subscription,
     _draft_observation: Subscription,
     composer_draft: composer_draft::State,
@@ -210,6 +213,10 @@ pub(crate) struct Conversation {
     draft_has_value: bool,
     follow_ups: follow_up::FollowUps,
     attachments: Vec<std::path::PathBuf>,
+    /// Text attachments over the text cap, as their last background read measured them.
+    oversized: std::collections::HashSet<std::path::PathBuf>,
+    /// Sizes attachments assigned without the attachment read; see `remeasure_attachments`.
+    measuring: Option<gpui::Task<()>>,
     pending_attachments: Vec<std::path::PathBuf>,
     attaching: bool,
     file_drag: bool,
@@ -297,6 +304,8 @@ pub(crate) struct Conversation {
     response_events: Option<Subscription>,
     response_menu: Option<ResponseMenu>,
     response_request: Option<(usize, foundry_core::response::TransferKind, Instant)>,
+    /// Save to Obsidian's menu or note picker, open at one reply.
+    obsidian_save: Option<response_transfer::ObsidianSave>,
 }
 impl Drop for Conversation {
     fn drop(&mut self) {
@@ -418,6 +427,21 @@ impl Conversation {
                 this.enable_mode(event.0, cx);
             },
         );
+        let attach_event = cx.subscribe(
+            &completion,
+            |this, _, event: &crate::composer::composer_completion::AttachPicked, cx| {
+                this.add_attachments(vec![event.0.clone()], cx);
+            },
+        );
+        let vault = crate::obsidian::vault(cx);
+        let vault_events = [
+            cx.subscribe(&vault, |this, _, _: &crate::obsidian::VaultEvent, cx| {
+                this.sync_vault(cx)
+            }),
+            cx.observe_global::<foundry_ui::preferences::Preferences>(|this, cx| {
+                this.sync_vault(cx)
+            }),
+        ];
         let command_removal = cx.subscribe(&input, |this, _, event: &input::CommandRemoved, cx| {
             this.clear_mode(event.0, cx)
         });
@@ -508,6 +532,8 @@ impl Conversation {
             input,
             completion,
             _completion_event: completion_event,
+            _attach_event: attach_event,
+            _vault_events: vault_events,
             _command_removal: command_removal,
             _draft_observation: draft_observation,
             composer_draft: draft_state,
@@ -517,6 +543,8 @@ impl Conversation {
             draft_has_value: false,
             follow_ups: Default::default(),
             attachments: Vec::new(),
+            oversized: Default::default(),
+            measuring: None,
             pending_attachments: Vec::new(),
             attaching: false,
             file_drag: false,
@@ -596,10 +624,30 @@ impl Conversation {
             response_events: None,
             response_menu: None,
             response_request: None,
+            obsidian_save: None,
             summary,
         };
+        conversation.sync_vault(cx);
         conversation.load_composer(cx);
         conversation
+    }
+    /// Offer the vault's notes under `@`, and Save to Obsidian on replies, only while the
+    /// Obsidian feature is on and its vault is indexed.
+    fn sync_vault(&mut self, cx: &mut Context<Self>) {
+        let enabled = cx
+            .try_global::<foundry_ui::preferences::Preferences>()
+            .is_some_and(|prefs| prefs.obsidian);
+        let index = enabled
+            .then(|| crate::obsidian::vault(cx).read(cx).index())
+            .flatten();
+        if index.is_none() && self.obsidian_save.take().is_some() {
+            // Its button is gone; a menu left open would float over nothing.
+            cx.notify();
+        }
+        self.transcript
+            .update(cx, |view, cx| view.set_obsidian_ready(index.is_some(), cx));
+        self.completion
+            .update(cx, |completion, cx| completion.set_vault(index, cx));
     }
     pub(crate) fn reveal_search(&mut self, row: usize, query: String, cx: &mut Context<Self>) {
         if !self.loaded || self.history_unloaded {
@@ -713,6 +761,7 @@ impl Render for Conversation {
                         .fold(panel, |panel, region| panel.ignore(region.clone())),
                 )
             })
+            .children(self.obsidian_popover(cx))
             .child(
                 div().flex_1().min_h_0().child(
                     self.transcript

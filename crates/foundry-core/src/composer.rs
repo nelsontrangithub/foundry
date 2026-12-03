@@ -9,6 +9,8 @@ use std::{
 
 pub const MAX_ATTACHMENTS: usize = 20;
 pub const MAX_EMBED_BYTES: u64 = 20 * 1024 * 1024;
+/// A text attachment larger than this sends only its path; the agent reads it itself.
+pub const MAX_TEXT_ATTACHMENT_BYTES: usize = 128 * 1024;
 
 /// Quote selected rendered text into the draft without replacing what is there.
 pub fn append_selection_quote(draft: &str, text: &str) -> String {
@@ -251,7 +253,7 @@ pub fn prepare_prompt(text: &str, cwd: &str, attachments: &[PathBuf]) -> Result<
     for path in attachments {
         let mut block = format!("Attached file: {}", path.display());
         if image_mime(path).is_none() {
-            if let Ok(body) = read_text(path, 128 * 1024) {
+            if let Ok(body) = read_text(path, MAX_TEXT_ATTACHMENT_BYTES) {
                 if !body.contains('\0') {
                     context_bytes += body.len();
                     if context_bytes > 512 * 1024 {
@@ -436,5 +438,24 @@ mod tests {
         assert!(prompt.contains("Inspect before edits."));
         assert!(prompt.contains("useful context"));
         assert!(prompt.ends_with("/native-test-skill do it"));
+    }
+    #[test]
+    fn oversized_text_attachment_sends_only_its_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let cwd = temp.path().to_str().unwrap();
+        let at_cap = temp.path().join("at-cap.md");
+        std::fs::write(&at_cap, "a".repeat(MAX_TEXT_ATTACHMENT_BYTES)).unwrap();
+        let prompt = prepare_prompt("read it", cwd, std::slice::from_ref(&at_cap)).unwrap();
+        assert!(
+            prompt.contains("<attached_file>"),
+            "a note at the cap is sent"
+        );
+
+        let over = temp.path().join("over.md");
+        std::fs::write(&over, "a".repeat(MAX_TEXT_ATTACHMENT_BYTES + 1)).unwrap();
+        let prompt = prepare_prompt("read it", cwd, std::slice::from_ref(&over)).unwrap();
+        assert!(prompt.contains(&format!("Attached file: {}", over.display())));
+        assert!(!prompt.contains("<attached_file>"));
+        assert!(prompt.ends_with("read it"));
     }
 }

@@ -107,6 +107,16 @@ impl AppCore {
                 cx.notify();
             });
         }
+        if changed(|a, b| a.obsidian != b.obsidian || a.obsidian_vault != b.obsidian_vault) {
+            // The app-wide owner, so a window with stale preferences cannot reset it.
+            // Turning the feature off stops the vault owner; its folder stays chosen.
+            let root = prefs
+                .obsidian
+                .then(|| prefs.obsidian_vault.clone())
+                .flatten()
+                .map(std::path::PathBuf::from);
+            crate::obsidian::vault(cx).update(cx, |vault, cx| vault.configure(root, cx));
+        }
         if let Some(receiver) = self.quick_shortcut.configure(prefs) {
             self.quick_shortcut.task = Some(cx.spawn(async move |_, cx| {
                 while receiver.recv().await.is_ok() {

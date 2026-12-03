@@ -27,6 +27,15 @@ impl Shell {
                 notes.set_active(false, cx);
             });
         }
+        if self.pages.active_app_view == Some(AppView::Obsidian)
+            && let Some(obsidian) = &self.page_tabs.obsidian
+        {
+            // Leaving with unsaved edits is the user's save, as it is for Notes.
+            obsidian.update(cx, |obsidian, cx| {
+                obsidian.flush(cx);
+                obsidian.set_active(false, cx);
+            });
+        }
         if let Some(id) = self.pages.active_terminal_tab.take()
             && let Some(terminal) = self.pages.terminal_tabs.get(&id)
         {
@@ -123,6 +132,11 @@ impl Shell {
                 .todos_page
                 .as_ref()
                 .map(|view| view.focus_handle(cx)),
+            Some(AppView::Obsidian) => self
+                .page_tabs
+                .obsidian
+                .as_ref()
+                .map(|view| view.focus_handle(cx)),
             None => return false,
         };
         if let Some(focus) = focus {
@@ -157,6 +171,40 @@ impl Shell {
             });
         }
         self.show_app_view(AppView::Notes, window, cx);
+    }
+
+    pub(super) fn open_obsidian(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.workspace.preferences.obsidian {
+            self.open_settings(crate::settings::Section::Obsidian, window, cx);
+            return;
+        }
+        self.prepare_app_view(
+            self.app_pane_id(&crate::workspace::AppPane::App(AppView::Obsidian)),
+            window,
+            cx,
+        );
+        if self.page_tabs.obsidian.is_none() {
+            let vault = crate::obsidian::vault(cx);
+            let view = cx.new(|cx| crate::obsidian::ObsidianPage::new(vault, cx));
+            self.pages.view_events.push(cx.subscribe_in(
+                &view,
+                window,
+                |this, _, event: &crate::obsidian::PageEvent, window, cx| match event {
+                    crate::obsidian::PageEvent::Close => this.close_app_resource(
+                        crate::workspace::AppPane::App(AppView::Obsidian),
+                        window,
+                        cx,
+                    ),
+                    crate::obsidian::PageEvent::ReadyToClose => {
+                        if let Some(close) = this.pages.obsidian_close.take() {
+                            close(this, window, cx);
+                        }
+                    }
+                },
+            ));
+            self.page_tabs.obsidian = Some(view);
+        }
+        self.show_app_view(AppView::Obsidian, window, cx);
     }
 
     pub(super) fn open_todos(&mut self, window: &mut Window, cx: &mut Context<Self>) {

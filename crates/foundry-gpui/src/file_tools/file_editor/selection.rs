@@ -118,7 +118,7 @@ impl FileEditor {
             return;
         }
         self.selection.pending = false;
-        if !self.visible || self.preview || self.document.is_none() {
+        if !self.add_to_chat || !self.visible || self.preview || self.document.is_none() {
             return;
         }
         let input = self.input.read(cx);
@@ -157,7 +157,8 @@ impl FileEditor {
             self.selection.dismiss();
         }
         self.selection.viewport = Some(viewport);
-        if !self.visible || self.preview || self.document.is_none() {
+        // The menu's only action is Add to chat.
+        if !self.add_to_chat || !self.visible || self.preview || self.document.is_none() {
             return None;
         }
         if self.selection.pending
@@ -189,6 +190,7 @@ impl FileEditor {
                         .child(
                             div()
                                 .id("editor-selection-chat")
+                                .debug_selector(|| "file-add-to-chat".into())
                                 .role(Role::Button)
                                 .map(foundry_ui::theme::tab_reachable)
                                 .aria_label("Add to chat")

@@ -3280,6 +3280,70 @@ fn explorer_files_share_the_review_pane_and_dirty_close_can_cancel_or_save(
 }
 
 #[gpui::test]
+fn quit_restart_and_window_close_ask_before_dropping_a_vault_note_draft(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        foundry_ui::clock::use_test_clock(cx);
+        crate::app_menu::init(cx);
+    });
+    use gpui::EntityInputHandler;
+    let folder = tempfile::tempdir().unwrap();
+    let note = folder.path().join("a.md");
+    std::fs::write(&note, "# A").unwrap();
+    let (window, _, _) = window(cx);
+    let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
+    let page = window
+        .update(cx, |shell, w, cx| {
+            shell.workspace.preferences.obsidian = true;
+            shell.workspace.preferences.obsidian_vault =
+                Some(folder.path().to_string_lossy().into_owned());
+            shell.open_obsidian(w, cx);
+            shell.page_tabs.obsidian.clone().unwrap()
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let editor = window
+        .update(cx, |_, w, cx| {
+            page.update(cx, |page, cx| page.edit_note("a.md", w, cx))
+        })
+        .unwrap()
+        .expect("the note opens in Edit");
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, w, cx| {
+            assert!(!shell.unsaved_files(cx));
+            let input = editor.read(cx).input.clone();
+            input.update(cx, |i, cx| i.replace_text_in_range(None, "draft ", w, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, cx| assert!(shell.unsaved_files(cx)))
+        .unwrap();
+    // The draft counts as a Review file's edits do: each way out asks, and Cancel keeps it.
+    for action in [&crate::Quit as &dyn gpui::Action, &crate::Restart] {
+        cx.cx.update(|cx| cx.dispatch_action(action));
+        cx.run_until_parked();
+        assert!(cx.has_pending_prompt());
+        cx.simulate_prompt_answer("Cancel");
+        cx.run_until_parked();
+    }
+    window
+        .update(cx, |shell, w, cx| assert!(!shell.allow_window_close(w, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.has_pending_prompt());
+    cx.simulate_prompt_answer("Cancel");
+    cx.run_until_parked();
+    window
+        .update(cx, |shell, _, cx| {
+            assert!(shell.unsaved_files(cx));
+            assert!(editor.read(cx).is_dirty());
+        })
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "# A");
+}
+
+#[gpui::test]
 fn native_workspace_menu_retains_its_root_fallback_for_a_retired_focus(cx: &mut TestAppContext) {
     cx.update(crate::app_menu::init);
     let (window, _, _) = window(cx);

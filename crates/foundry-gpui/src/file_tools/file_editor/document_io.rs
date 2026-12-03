@@ -3,7 +3,7 @@ use super::*;
 
 impl FileEditor {
     pub(super) fn load(&mut self, force: bool, cx: &mut Context<Self>) {
-        if self.saving || (!force && self.load_task.is_some()) {
+        if self.saving || self.detached || (!force && self.load_task.is_some()) {
             return;
         }
         let requested_from = force.then(|| self.input.read(cx).content.clone());
@@ -78,7 +78,7 @@ impl FileEditor {
                             input.reload_file(text, !first && !discard, cx);
                         });
                         this.dirty = false;
-                        if first && (this.is_markdown() || this.is_svg()) {
+                        if first && !this.source_only && (this.is_markdown() || this.is_svg()) {
                             this.preview = cx
                                 .try_global::<foundry_ui::preferences::Preferences>()
                                 .is_none_or(|prefs| prefs.file_view_mode != "source");
@@ -213,16 +213,21 @@ impl FileEditor {
         }));
     }
     pub(crate) fn save(&mut self, cx: &mut Context<Self>) {
-        if self.saving || self.input.read(cx).is_composing() || self.document.is_none() {
+        if self.saving
+            || self.detached
+            || self.input.read(cx).is_composing()
+            || self.document.is_none()
+        {
             return;
         }
         self.load_task = None;
         let source = self.input.read(cx).content.clone();
         let at = self.input.read(cx).selection_range().end;
         let path = self.path.clone();
-        let format = cx
-            .try_global::<foundry_ui::preferences::Preferences>()
-            .is_none_or(|p| p.format_on_save);
+        let format = self.format_on_save
+            && cx
+                .try_global::<foundry_ui::preferences::Preferences>()
+                .is_none_or(|p| p.format_on_save);
         self.saving = true;
         self.error = None;
         cx.spawn(async move |this, cx| {
@@ -296,6 +301,10 @@ impl FileEditor {
         cx.notify();
     }
     pub(super) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Nothing on disk belongs to a detached draft, so there is nothing to reload.
+        if self.detached {
+            return;
+        }
         if !self.dirty {
             self.load(true, cx);
             return;
@@ -315,7 +324,7 @@ impl FileEditor {
         .detach();
     }
     pub(super) fn save_my_changes(&mut self, cx: &mut Context<Self>) {
-        if self.saving || self.document.is_none() {
+        if self.saving || self.detached || self.document.is_none() {
             return;
         }
         self.load_task = None;

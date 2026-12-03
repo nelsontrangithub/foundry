@@ -742,6 +742,7 @@ impl Shell {
                 bot_document_tabs: HashMap::new(),
                 bot_pane_views: HashMap::new(),
                 todos_page: None,
+                obsidian: None,
             },
             project_todos: None,
             team_histories: Default::default(),
@@ -760,6 +761,7 @@ impl Shell {
                 search: None,
                 parked_search: None,
                 saved_search: None,
+                obsidian_close: None,
             },
             order: Vec::new(),
             workspace,
@@ -1642,6 +1644,11 @@ impl Shell {
             .reviews
             .values()
             .any(|pane| pane.read(cx).unsaved_files(cx))
+            || self
+                .page_tabs
+                .obsidian
+                .as_ref()
+                .is_some_and(|page| page.read(cx).has_unsaved_edits(cx))
     }
 
     fn prepare_notes_close(&self, cx: &mut Context<Self>) -> bool {

@@ -1,0 +1,1 @@
+Moved: Projects/Idea2.md -> assets/Idea2.md

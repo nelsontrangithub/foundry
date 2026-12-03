@@ -123,6 +123,7 @@ impl FileEditor {
     pub(super) fn view_mode_control(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("file-mode")
+            .debug_selector(|| "file-view-mode".into())
             .role(Role::TabList)
             .aria_label("File view")
             .h(px(CONTROL_HEIGHT))

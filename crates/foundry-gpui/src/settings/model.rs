@@ -22,6 +22,7 @@ pub(crate) enum Section {
     #[serde(alias = "meetings")]
     Notes,
     Todos,
+    Obsidian,
     Archive,
     Worktrees,
     Vox,
@@ -58,12 +59,13 @@ pub(crate) const GROUPS: [(&str, &[Section]); 3] = [
             Section::Jira,
             Section::Notes,
             Section::Todos,
+            Section::Obsidian,
         ],
     ),
 ];
 
 impl Section {
-    pub(crate) const ALL: [Section; 17] = [
+    pub(crate) const ALL: [Section; 18] = [
         Section::General,
         Section::Appearance,
         Section::Keybindings,
@@ -78,6 +80,7 @@ impl Section {
         Section::Jira,
         Section::Notes,
         Section::Todos,
+        Section::Obsidian,
         Section::Archive,
         Section::Worktrees,
         Section::Vox,
@@ -99,6 +102,7 @@ impl Section {
             Section::Jira => "jira",
             Section::Notes => "notes",
             Section::Todos => "todos",
+            Section::Obsidian => "obsidian",
             Section::Archive => "archive",
             Section::Worktrees => "worktrees",
         }
@@ -120,6 +124,7 @@ impl Section {
             Section::Jira => "Jira",
             Section::Notes => "Notes",
             Section::Todos => "To-dos",
+            Section::Obsidian => "Obsidian",
             Section::Archive => "Archive",
             Section::Worktrees => "Worktrees",
         }
@@ -143,6 +148,7 @@ impl Section {
             Section::Jira => "Jira Cloud issues, projects, and filters.",
             Section::Notes => "Writing, recording, and summaries.",
             Section::Todos => "Task boards for projects and Bots.",
+            Section::Obsidian => "Browse and edit an Obsidian vault beside your chats.",
             Section::Archive => "Projects and conversations you have archived.",
             Section::Worktrees => "Manage additional worktrees for each project.",
         }
@@ -176,6 +182,7 @@ impl Section {
                 "notebook markdown scratchpad meeting recording audio transcript summary prompt ai model effort reasoning"
             }
             Section::Todos => "tasks todo checklists boards",
+            Section::Obsidian => "vault markdown wikilinks daily notes",
             Section::Archive => "archived restore delete hidden",
             Section::Worktrees => "git branch worktree working copy project create delete",
         }
@@ -198,6 +205,7 @@ impl Section {
             Section::Jira => "inbox-jira",
             Section::Notes => "note",
             Section::Todos => "check-circle",
+            Section::Obsidian => crate::workspace::SidebarNavigation::Obsidian.icon(),
             Section::Archive => "archive",
             Section::Worktrees => "folder-tree",
         }
@@ -253,6 +261,12 @@ pub(crate) const INDEX: &[(&str, Section, &str, &str)] = &[
         Section::Notes,
         "Notes",
         "notebook markdown rail scratchpad",
+    ),
+    (
+        "obsidian",
+        Section::Obsidian,
+        "Obsidian",
+        "vault notes markdown wikilinks",
     ),
     (
         "quick-composer",

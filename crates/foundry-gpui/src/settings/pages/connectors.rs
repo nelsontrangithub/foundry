@@ -67,7 +67,7 @@ impl SettingsView {
                 },
             ));
         }
-        for section in [Section::Notes, Section::Todos] {
+        for section in [Section::Notes, Section::Todos, Section::Obsidian] {
             let toggle = self.local_feature_toggle(section, cx);
             rows.push(self.row(
                 None,
@@ -104,6 +104,7 @@ impl SettingsView {
         let enabled = match section {
             Section::Notes => self.prefs.notes,
             Section::Todos => self.prefs.todos,
+            Section::Obsidian => self.prefs.obsidian,
             _ => unreachable!(),
         };
         self.toggle(
@@ -123,6 +124,7 @@ impl SettingsView {
                 this.update(cx, |p| match section {
                     Section::Notes => p.notes = enabled,
                     Section::Todos => p.todos = enabled,
+                    Section::Obsidian => p.obsidian = enabled,
                     _ => unreachable!(),
                 });
             },
@@ -137,6 +139,7 @@ impl SettingsView {
         let description = match section {
             Section::Notes => "Saved notes and recordings are kept when turned off.",
             Section::Todos => "Saved tasks are kept when turned off.",
+            Section::Obsidian => "Your vault folder is left as it is when turned off.",
             _ => unreachable!(),
         };
         let toggle = self.local_feature_toggle(section, cx);
@@ -149,6 +152,7 @@ impl SettingsView {
                     match section {
                         Section::Notes => "Enable notes",
                         Section::Todos => "Enable to-dos",
+                        Section::Obsidian => "Enable Obsidian",
                         _ => unreachable!(),
                     },
                     Some(description.into()),

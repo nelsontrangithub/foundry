@@ -630,6 +630,7 @@ impl Conversation {
             .flatten()
             .filter_map(|file| file["path"].as_str().map(std::path::PathBuf::from))
             .collect();
+        self.remeasure_attachments(cx);
         self.input.update(cx, |input, cx| {
             input.set_text(payload["text"].as_str().unwrap_or_default().into(), cx);
             let start = payload["selectionStart"].as_u64().unwrap_or(0) as usize;

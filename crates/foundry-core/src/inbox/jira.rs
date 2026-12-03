@@ -335,13 +335,13 @@ fn read_jira_response(result: Result<ureq::Response, ureq::Error>) -> Result<Val
             return Err("Jira email or API token is invalid".into());
         }
         Err(ureq::Error::Status(status, response)) => {
-            let body = super::bounded::body(response.into_reader())?;
+            let body = crate::bounded::body(response.into_reader())?;
             return Err(jira_http_error(status, &body));
         }
         Err(_) => return Err("Could not reach Jira".into()),
     };
     let status = response.status();
-    let body = super::bounded::body(response.into_reader())?;
+    let body = crate::bounded::body(response.into_reader())?;
     if !(200..300).contains(&status) {
         return Err(jira_http_error(status, &body));
     }

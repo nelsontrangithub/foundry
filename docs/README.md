@@ -9,6 +9,7 @@ Start with [building](building.md), [architecture](architecture.md), and the [re
 - [Vox](vox.md) and [Minions](minions.md)
 - [Agent app access](agent-access.md) and [visuals](visuals.md)
 - [Meetings](meetings.md)
+- [Obsidian](obsidian.md)
 - [Codebase Memory](codebase.md)
 - [Native terminal](terminal.md)
 - [Inbox](inbox.md), [Jira](jira.md) and [ticket context](ticket-context.md)

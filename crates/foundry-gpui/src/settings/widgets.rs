@@ -356,6 +356,7 @@ impl SettingsView {
                     | "tab-animations"
                     | "notes"
                     | "todos"
+                    | "obsidian"
                     | "vox-enabled"
                     | "vox-silent"
                     | "bot-minions"

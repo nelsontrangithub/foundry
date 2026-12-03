@@ -155,6 +155,7 @@ impl Conversation {
             && self.pending_search.is_none()
             && self.response_request.is_none()
             && self.response_menu.is_none()
+            && self.obsidian_save.is_none()
             && self.transcript.read(cx).can_suspend_history()
     }
 

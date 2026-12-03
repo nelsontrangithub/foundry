@@ -902,6 +902,7 @@ impl Conversation {
                 )
             })
             .children(self.model_list_popover(cx))
+            .children(self.obsidian_popover(cx))
             .child({
                 // Conversation owns the transcript/composer boundary. Keep the
                 // floating identity inside that viewport, including when a

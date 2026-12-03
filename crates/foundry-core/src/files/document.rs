@@ -4,6 +4,8 @@ use std::io::Read;
 
 pub const MAX_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 16 * 1024;
+/// Why `save_document` refused: the file is no longer what was read.
+pub const CHANGED_ON_DISK: &str = "The file changed on disk. Reload it before saving your edits.";
 const MAX_PREVIEW_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -250,7 +252,7 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
 
     let destination = std::fs::canonicalize(expand_home(path)).map_err(|e| e.to_string())?;
     if !matches_disk(&destination, &document.disk)? {
-        return Err("The file changed on disk. Reload it before saving your edits.".into());
+        return Err(CHANGED_ON_DISK.into());
     }
     let parent = destination.parent().ok_or("File has no parent directory")?;
     let name = destination
@@ -276,7 +278,7 @@ pub fn save_document(path: &Path, document: &TextDocument, text: &str) -> Result
         std::fs::set_permissions(&temporary, permissions).map_err(|e| e.to_string())?;
         // Check again after writing, so an edit during the save is also caught.
         if !matches_disk(&destination, &document.disk)? {
-            return Err("The file changed on disk. Reload it before saving your edits.".into());
+            return Err(CHANGED_ON_DISK.into());
         }
         drop(file);
         std::fs::rename(&temporary, &destination).map_err(|e| e.to_string())?;

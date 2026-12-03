@@ -1,5 +1,7 @@
 //! Native Markdown model for AgentMarkdown's Streamdown elements.
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, CodeBlockKind, Event, HeadingLevel, LinkType, Options, Parser, Tag, TagEnd,
+};
 use std::{iter::Peekable, sync::Arc};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -12,6 +14,9 @@ pub struct InlineStyle {
     pub task: Option<TaskMarker>,
     pub math: bool,
     pub search: Option<bool>,
+    /// Secondary ink for text that looks like a link but goes nowhere, such
+    /// as an unresolved wikilink.
+    pub muted: bool,
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskMarker {
@@ -274,47 +279,107 @@ fn mend_prose(source: &str) -> String {
     text
 }
 type Events<'a> = Peekable<std::vec::IntoIter<Event<'a>>>;
+
+/// The chat dialect. Notes add only hard breaks; vault notes add wikilinks.
+const CHAT_OPTIONS: Options = Options::ENABLE_TABLES
+    .union(Options::ENABLE_STRIKETHROUGH)
+    .union(Options::ENABLE_TASKLISTS)
+    .union(Options::ENABLE_MATH);
+const VAULT_OPTIONS: Options = CHAT_OPTIONS.union(Options::ENABLE_WIKILINKS);
+
+/// A vault note's frontmatter, kept out of the rendered blocks, and its body.
+pub struct VaultMarkdown {
+    pub frontmatter: Option<String>,
+    pub tree: BlockTree,
+}
+
 pub fn parse_full(text: &str) -> BlockTree {
-    parse_with_breaks(text, false)
+    parse_with(text, CHAT_OPTIONS, false)
 }
 
 /// Notes preserve prose line breaks, matching AgentMarkdown's hardBreaks flag.
 pub fn parse_full_hard_breaks(text: &str) -> BlockTree {
-    parse_with_breaks(text, true)
+    parse_with(text, CHAT_OPTIONS, true)
 }
 
-fn parse_with_breaks(text: &str, hard_breaks: bool) -> BlockTree {
+/// Vault notes read like Notes plus `[[wikilinks]]` and YAML frontmatter. A
+/// wikilink's run links `wiki:<target>` for the caller to resolve; its text
+/// is the alias, or the target when there is none.
+pub fn parse_vault(text: &str) -> VaultMarkdown {
+    let (frontmatter, body) = split_frontmatter(text);
+    VaultMarkdown {
+        frontmatter: frontmatter.map(str::to_owned),
+        tree: parse_vault_body(body),
+    }
+}
+
+/// Vault prose without frontmatter detection: the body `split_frontmatter`
+/// returns, or any slice of it.
+pub fn parse_vault_body(text: &str) -> BlockTree {
+    parse_with(text, VAULT_OPTIONS, true)
+}
+
+/// Splits a note into its frontmatter and body. As in Obsidian, only a YAML
+/// block opening the note on its first line is frontmatter: a `---` line,
+/// a non-blank first line, and a closing `---` line. A dashed block
+/// anywhere else is ordinary Markdown.
+pub fn split_frontmatter(text: &str) -> (Option<&str>, &str) {
+    // pulldown-cmark's fence rules: the opening fence may trail any
+    // whitespace, the closing one only spaces. Obsidian closes only with
+    // `---`, so a `...` line stays prose.
+    let opens = |line: &str| {
+        line.strip_prefix("---")
+            .is_some_and(|rest| rest.trim_ascii().is_empty())
+    };
+    let closes = |line: &str| {
+        line.strip_prefix("---")
+            .is_some_and(|rest| matches!(rest.trim_start_matches(' '), "" | "\n" | "\r\n"))
+    };
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| opens(line)) else {
+        return (None, text);
+    };
+    let start = first.len();
+    let mut at = start;
+    for line in lines {
+        let closes = closes(line);
+        if at == start && (closes || line.trim().is_empty()) {
+            break;
+        }
+        if closes {
+            return (Some(&text[start..at]), &text[at + line.len()..]);
+        }
+        at += line.len();
+    }
+    (None, text)
+}
+
+fn parse_with(text: &str, options: Options, hard_breaks: bool) -> BlockTree {
     // Whether each code block, in document order, is complete. Nesting
     // mirrors `blocks`, which skips blocks 32 containers deep.
     let mut complete = Vec::new();
     let mut depth = 0usize;
-    let mut events = Parser::new_ext(
-        text,
-        Options::ENABLE_TABLES
-            | Options::ENABLE_STRIKETHROUGH
-            | Options::ENABLE_TASKLISTS
-            | Options::ENABLE_MATH,
-    )
-    .into_offset_iter()
-    .map(|(event, range)| {
-        match &event {
-            Event::Start(Tag::BlockQuote(_) | Tag::Item) => depth += 1,
-            Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => depth = depth.saturating_sub(1),
-            Event::Start(Tag::CodeBlock(kind)) if depth < 32 => complete.push(match kind {
-                CodeBlockKind::Fenced(_) => fence_complete(text, range),
-                CodeBlockKind::Indented => true,
-            }),
-            _ => {}
-        }
-        if hard_breaks && matches!(event, Event::SoftBreak) {
-            Event::HardBreak
-        } else {
-            event
-        }
-    })
-    .collect::<Vec<_>>()
-    .into_iter()
-    .peekable();
+    let mut events = Parser::new_ext(text, options)
+        .into_offset_iter()
+        .map(|(event, range)| {
+            match &event {
+                Event::Start(Tag::BlockQuote(_) | Tag::Item) => depth += 1,
+                Event::End(TagEnd::BlockQuote(_) | TagEnd::Item) => depth = depth.saturating_sub(1),
+                Event::Start(Tag::CodeBlock(kind)) if depth < 32 => complete.push(match kind {
+                    CodeBlockKind::Fenced(_) => fence_complete(text, range),
+                    CodeBlockKind::Indented => true,
+                }),
+                _ => {}
+            }
+            if hard_breaks && matches!(event, Event::SoftBreak) {
+                Event::HardBreak
+            } else {
+                event
+            }
+        })
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
     let mut blocks = blocks(&mut events, None, 0);
     mark_complete(&mut blocks, &mut complete.into_iter());
     BlockTree {
@@ -543,6 +608,11 @@ fn inline_span(
         Tag::Strong => style.bold = true,
         Tag::Emphasis => style.italic = true,
         Tag::Strikethrough => style.strikethrough = true,
+        Tag::Link {
+            link_type: LinkType::WikiLink { .. },
+            dest_url,
+            ..
+        } => style.link = Some(format!("wiki:{dest_url}")),
         Tag::Link { dest_url, .. } if dest_url.as_ref() != "streamdown:incomplete-link" => {
             style.link = Some(dest_url.into_string());
         }
@@ -597,6 +667,123 @@ mod note_break_tests {
             panic!("expected code")
         };
         assert_eq!(code, "one\ntwo\n");
+    }
+}
+
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+
+    fn runs(tree: &BlockTree) -> Vec<&InlineRun> {
+        tree.blocks
+            .iter()
+            .flat_map(|top| match &top.block {
+                Block::Paragraph { runs } | Block::Heading { runs, .. } => runs.iter().collect(),
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn vault_parse_marks_wikilinks_and_keeps_aliases_as_text() {
+        let parsed = parse_vault("See [[Idea|my idea]] and [[Plan#Goals]]");
+        assert_eq!(parsed.frontmatter, None);
+        let links: Vec<_> = runs(&parsed.tree)
+            .into_iter()
+            .filter_map(|run| Some((run.text.as_str(), run.style.link.as_deref()?)))
+            .collect();
+        assert_eq!(
+            links,
+            [("my idea", "wiki:Idea"), ("Plan#Goals", "wiki:Plan#Goals")]
+        );
+        // Vault notes keep the Notes dialect's hard line breaks.
+        let text: String = runs(&parse_vault("one\ntwo").tree)
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "one\ntwo");
+    }
+
+    #[test]
+    fn vault_parse_extracts_frontmatter_without_rendering_it() {
+        let parsed = parse_vault("---\ntags:\n  - a\n---\n# T");
+        assert_eq!(parsed.frontmatter.as_deref(), Some("tags:\n  - a\n"));
+        assert_eq!(parsed.tree.blocks.len(), 1);
+        let Block::Heading { level: 1, runs } = &parsed.tree.blocks[0].block else {
+            panic!("expected the heading first")
+        };
+        assert_eq!(runs[0].text, "T");
+    }
+
+    #[test]
+    fn chat_parse_leaves_double_brackets_as_text() {
+        for tree in [parse_full("[[Idea]]"), parse_full_hard_breaks("[[Idea]]")] {
+            let runs = runs(&tree);
+            assert!(runs.iter().all(|run| run.style.link.is_none()));
+            let text: String = runs.iter().map(|run| run.text.as_str()).collect();
+            assert_eq!(text, "[[Idea]]");
+        }
+        // Chat has no frontmatter: a leading `---` stays a rule.
+        let tree = parse_full("---\ntags: a\n---\n# T");
+        assert!(matches!(tree.blocks[0].block, Block::Rule));
+    }
+
+    #[test]
+    fn vault_parse_keeps_a_mid_note_dashed_block_as_content() {
+        fn shape(tree: &BlockTree) -> Vec<String> {
+            let text = |runs: &[InlineRun]| -> String {
+                runs.iter().map(|run| run.text.as_str()).collect()
+            };
+            tree.blocks
+                .iter()
+                .map(|top| match &top.block {
+                    Block::Paragraph { runs } => format!("p {}", text(runs)),
+                    Block::Heading { level, runs } => format!("h{level} {}", text(runs)),
+                    Block::Rule => "rule".into(),
+                    _ => "other".into(),
+                })
+                .collect()
+        }
+        let text = "Intro\n\n---\n## Section\ntext\n---\n";
+        let parsed = parse_vault(text);
+        assert_eq!(parsed.frontmatter, None);
+        assert_eq!(
+            shape(&parsed.tree),
+            ["p Intro", "rule", "h2 Section", "h2 text"]
+        );
+        // The same blocks chat parsing draws.
+        assert_eq!(shape(&parsed.tree), shape(&parse_full_hard_breaks(text)));
+
+        // Only the block opening the note is frontmatter.
+        let parsed = parse_vault("---\na: 1\n---\nBody\n\n---\nkey: value\n---\n");
+        assert_eq!(parsed.frontmatter.as_deref(), Some("a: 1\n"));
+        assert_eq!(shape(&parsed.tree), ["p Body", "rule", "h2 key: value"]);
+
+        // A blank or closing first line opens no block, as in pulldown-cmark;
+        // only `---` closes one, as in Obsidian.
+        for (text, expected) in [
+            ("---\n\na: 1\n---\n", (None, "---\n\na: 1\n---\n")),
+            ("---\n---\n", (None, "---\n---\n")),
+            ("----\na: 1\n---\n", (None, "----\na: 1\n---\n")),
+            ("--- \r\na: 1\r\n---  \r\nBody", (Some("a: 1\r\n"), "Body")),
+            ("---\t\na: 1\n---", (Some("a: 1\n"), "")),
+            ("---\na: 1\n...\n", (None, "---\na: 1\n...\n")),
+        ] {
+            assert_eq!(split_frontmatter(text), expected, "text={text:?}");
+        }
+    }
+
+    #[test]
+    fn vault_parse_keeps_prose_before_a_dotted_line() {
+        // A rule, prose, then `...`: no frontmatter, and nothing is lost.
+        let parsed = parse_vault("---\nprose\n...\nmore");
+        assert_eq!(parsed.frontmatter, None);
+        assert!(matches!(parsed.tree.blocks[0].block, Block::Rule));
+        let text: String = runs(&parsed.tree)
+            .iter()
+            .map(|run| run.text.as_str())
+            .collect();
+        assert_eq!(text, "prose\n...\nmore");
     }
 }
 

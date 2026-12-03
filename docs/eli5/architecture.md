@@ -34,7 +34,7 @@ The app checks whether the clipboard changed twice a second. It makes small imag
 
 Rust controls Vox calls and translates desktop Copilot requests. Small JavaScript helpers handle editor language tools and voice audio. The editor helpers get a limited amount of working time, and time spent waiting while other apps keep the computer busy does not count against it. Empty conversations show the composer, and session titles stay still. Notes, recordings and their summaries are drawn by the app itself. Vox audio and HTML previews use separate browser surfaces, and HTML previews cannot send commands to the app.
 
-Notes, Automations, connector pages, Todos and Search share [one compact design](native-pages.md). The same controls use the same sizes and colors. Narrow windows keep navigation usable without throwing away the selected item or unfinished text.
+Notes, Obsidian, Automations, connector pages, Todos and Search share [one compact design](native-pages.md). The same controls use the same sizes and colors. Narrow windows keep navigation usable without throwing away the selected item or unfinished text.
 
 The [repository map](repository.md) shows where each part lives. Embedded helper code has its own folder; the scripts folder contains developer tools.
 
@@ -64,7 +64,7 @@ Side questions keep their own replies and unfinished drafts. You can switch betw
 
 Long indexed Bot chats opened from the Bot panel first show their newest messages. Scroll up or choose Load earlier messages to read older parts without losing your place. If the saved chat changes elsewhere, the app reloads it when you request another page; if loading fails temporarily, you can retry. Before a Bot runs or a message changes, the app loads the complete chat so older messages stay safe. Other kinds of history keep their existing loading behavior.
 
-Bots, sessions, terminals, notes, GitHub/GitLab/Jira items, Search, Automations and To-dos open in tabs. Different notes and items can stay open independently. Opening the same item again takes you back to its existing tab and unfinished work.
+Bots, sessions, terminals, notes, the Obsidian vault, GitHub/GitLab/Jira items, Search, Automations and To-dos open in tabs. Different notes and items can stay open independently. Opening the same item again takes you back to its existing tab and unfinished work.
 
 Click a project to return to its workspace.
 

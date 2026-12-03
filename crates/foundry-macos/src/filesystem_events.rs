@@ -60,6 +60,7 @@ unsafe extern "C" {
         flags: u32,
     ) -> *mut c_void;
     fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *const DispatchQueue);
+    fn FSEventStreamSetExclusionPaths(stream: *mut c_void, paths: CFArrayRef) -> u8;
     fn FSEventStreamStart(stream: *mut c_void) -> u8;
     fn FSEventStreamStop(stream: *mut c_void);
     fn FSEventStreamInvalidate(stream: *mut c_void);
@@ -78,6 +79,17 @@ unsafe impl Send for Watch {}
 
 impl Watch {
     pub fn start(paths: &[PathBuf]) -> Option<Self> {
+        Self::open(paths, &[])
+    }
+
+    /// Like `start`, but the stream never reports changes under `excluded` (at most
+    /// eight folders, which must lie inside a watched path). An exclusion is only an
+    /// optimization: if the system rejects it, the watch still starts and reports them.
+    pub fn start_excluding(paths: &[PathBuf], excluded: &[PathBuf]) -> Option<Self> {
+        Self::open(paths, excluded)
+    }
+
+    fn open(paths: &[PathBuf], excluded: &[PathBuf]) -> Option<Self> {
         if paths.is_empty() {
             return None;
         }
@@ -111,6 +123,17 @@ impl Watch {
                 NO_DEFER | WATCH_ROOT,
             ))?;
             FSEventStreamSetDispatchQueue(stream.as_ptr(), &*queue);
+            if !excluded.is_empty() {
+                let strings: Vec<_> = excluded
+                    .iter()
+                    .filter_map(|path| path.to_str().map(CFString::new))
+                    .collect();
+                // Must precede the start; the stream retains the array.
+                FSEventStreamSetExclusionPaths(
+                    stream.as_ptr(),
+                    CFArray::from_CFTypes(&strings).as_concrete_TypeRef(),
+                );
+            }
             if FSEventStreamStart(stream.as_ptr()) == 0 {
                 FSEventStreamInvalidate(stream.as_ptr());
                 FSEventStreamRelease(stream.as_ptr());
@@ -188,4 +211,50 @@ unsafe extern "C" fn publish(
     }
     signal.changes.fetch_or(changes, Ordering::Release);
     let _ = signal.wake.try_send(());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        fs,
+        time::{Duration, Instant},
+    };
+
+    fn woke(watch: &Watch, within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        while Instant::now() < deadline {
+            if watch.events.try_recv().is_ok() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    #[test]
+    fn an_excluded_folder_is_silent_while_the_rest_still_reports() {
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path().canonicalize().unwrap();
+        let quiet = root.join(".obsidian");
+        fs::create_dir(&quiet).unwrap();
+        let watch =
+            Watch::start_excluding(std::slice::from_ref(&root), std::slice::from_ref(&quiet))
+                .expect("watch");
+        // Setup writes just before the start can still be delivered; let them settle.
+        std::thread::sleep(Duration::from_secs(1));
+        while watch.events.try_recv().is_ok() {}
+
+        fs::write(quiet.join("workspace.json"), "{}").unwrap();
+        assert!(
+            !woke(&watch, Duration::from_secs(2)),
+            "excluded change reported"
+        );
+
+        fs::write(root.join("note.md"), "# note").unwrap();
+        assert!(
+            woke(&watch, Duration::from_secs(10)),
+            "ordinary change missed"
+        );
+    }
 }

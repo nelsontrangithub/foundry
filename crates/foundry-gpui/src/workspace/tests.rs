@@ -159,7 +159,7 @@ fn terminal_legacy_restore_preserves_other_tabs_and_upgrades_scope_identity() {
 #[test]
 fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_state() {
     let saved = serde_json::json!({
-        "sidebar_navigation_order": ["notes", "unknown", "plugins", "github", "notes", "meetings", "automations"],
+        "sidebar_navigation_order": ["notes", "unknown", "plugins", "github", "obsidian", "notes", "meetings", "automations"],
         "sidebar_hidden_connectors": ["github"],
         "compact_session_cards": false,
         "sidebar_activity_visible": true,
@@ -170,6 +170,7 @@ fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_sta
         [
             "notes",
             "github",
+            "obsidian",
             "automations",
             "codebase",
             "gitlab",
@@ -177,7 +178,10 @@ fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_sta
             "todos"
         ]
     );
-    use SidebarNavigation::{Automations, Connector as Provider, Notes};
+    use SidebarNavigation::{Automations, Connector as Provider, Notes, Obsidian};
+    assert_eq!(SidebarNavigation::from_id("obsidian"), Some(Obsidian));
+    let position = |item| SidebarNavigation::ALL.iter().position(|i| *i == item);
+    assert_eq!(position(Obsidian), position(Notes).map(|ix| ix + 1));
     let available = [
         Provider(Connector::Github),
         Provider(Connector::Jira),
@@ -190,6 +194,7 @@ fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_sta
         [
             "jira",
             "notes",
+            "obsidian",
             "github",
             "codebase",
             "gitlab",
@@ -209,6 +214,7 @@ fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_sta
         [
             "jira",
             "notes",
+            "obsidian",
             "automations",
             "codebase",
             "gitlab",
@@ -245,6 +251,7 @@ fn sidebar_navigation_normalizes_ids_and_preserves_disabled_slots_and_hidden_sta
             "jira",
             "gitlab",
             "notes",
+            "obsidian",
             "automations",
             "codebase",
             "github",

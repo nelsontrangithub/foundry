@@ -6,6 +6,11 @@ use foundry_core::files::document;
 #[action(namespace = file_editor, no_json)]
 pub(crate) struct OpenPath(pub String);
 
+/// Opens a vault note in the vault page. Rendered `vault:` links dispatch it.
+#[derive(Clone, Debug, PartialEq, gpui::Action)]
+#[action(namespace = obsidian, no_json)]
+pub(crate) struct OpenVaultLink(pub String); // vault-relative note path
+
 /// File links may include a one-based line and column (`:12:4` or `#L12`).
 pub(crate) fn file_location(raw: &str, cwd: &str) -> (String, Option<(usize, usize)>) {
     let mut path = raw.strip_prefix("file://").unwrap_or(raw).to_owned();

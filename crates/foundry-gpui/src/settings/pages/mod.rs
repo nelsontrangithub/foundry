@@ -9,6 +9,7 @@ mod general;
 mod inbox;
 mod keybindings;
 mod mcp;
+mod obsidian;
 mod providers;
 mod skills;
 mod vox;
@@ -17,6 +18,7 @@ mod worktrees;
 pub(super) use appearance::parse_hex;
 pub(super) use inbox::InboxState;
 pub(super) use keybindings::command_shortcut;
+pub(super) use obsidian::ObsidianState;
 
 use super::{Section, SettingsView};
 use gpui::{AnyElement, Context, Window};
@@ -39,6 +41,7 @@ impl SettingsView {
             Section::Jira => self.connector_page(crate::workspace::Connector::Jira, cx),
             Section::Notes => self.notes_page(cx),
             Section::Todos => self.local_feature_page(Section::Todos, cx),
+            Section::Obsidian => self.obsidian_page(cx),
             Section::Archive => self.archive_page(cx),
             Section::Worktrees => self.worktrees_page(cx),
         }

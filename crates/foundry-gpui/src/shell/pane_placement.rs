@@ -27,6 +27,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if !self.prepare_app_pane_close(id, cx) {
+            self.close_after_save(
+                id,
+                move |this, window, cx| this.close_pane_confirmed(id, window, cx),
+                cx,
+            );
             return;
         }
         let active = self.workspace.active;

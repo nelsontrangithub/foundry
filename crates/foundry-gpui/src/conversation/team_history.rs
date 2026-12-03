@@ -145,6 +145,7 @@ impl Conversation {
             )
             // Approval controls retain their exact-request authority; questions go to the parent.
             .child(self.approval_shelf(window, cx))
+            .children(self.obsidian_popover(cx))
             .into_any_element()
     }
 }

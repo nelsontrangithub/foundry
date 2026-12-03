@@ -99,6 +99,7 @@ impl Conversation {
                 .collect();
             self.input
                 .update(cx, |input, cx| input.set_text(text.into(), cx));
+            self.remeasure_attachments(cx);
             self.persist_composer(cx);
         }
         let writer = self.composer_draft.writer.clone();

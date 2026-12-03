@@ -18,6 +18,10 @@ pub struct Preferences {
     pub tab_animations: bool,
     pub notes: bool,
     pub todos: bool,
+    /// The Obsidian vault page; off until chosen in Settings.
+    pub obsidian: bool,
+    /// The vault folder, kept when the feature is turned off.
+    pub obsidian_vault: Option<String>,
     pub quick_composer: bool,
     pub clipboard_history: bool,
     pub dictation_enabled: bool,
@@ -129,6 +133,8 @@ impl Default for Preferences {
             tab_animations: false,
             notes: true,
             todos: true,
+            obsidian: false,
+            obsidian_vault: None,
             quick_composer: false,
             clipboard_history: true,
             dictation_enabled: false,
@@ -316,5 +322,36 @@ impl Preferences {
                 .and_then(|suffix| suffix.strip_prefix(':'))
                 == Some(model)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn obsidian_edits_merge_without_clobbering_a_concurrent_change() {
+        let before = Preferences::default();
+        assert!(!before.obsidian && before.obsidian_vault.is_none());
+        let mut current = before.clone();
+        current.notes = false;
+        let mut next = before.clone();
+        next.obsidian = true;
+        next.obsidian_vault = Some("/vaults/Work".into());
+        current.apply_edits(&before, &next);
+        assert!(current.obsidian);
+        assert_eq!(current.obsidian_vault.as_deref(), Some("/vaults/Work"));
+        assert!(!current.notes, "an unrelated concurrent edit survives");
+
+        let before = current.clone();
+        let mut next = current.clone();
+        next.obsidian_vault = None;
+        current.chat_background = Some("/backgrounds/a.png".into());
+        current.apply_edits(&before, &next);
+        assert_eq!(current.obsidian_vault, None);
+        assert_eq!(
+            current.chat_background.as_deref(),
+            Some("/backgrounds/a.png")
+        );
     }
 }

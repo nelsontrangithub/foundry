@@ -41,6 +41,7 @@ const SHOTS: &[(&str, Option<usize>, (f32, f32))] = &[
     ("changes", Some(0), (1390., 890.)),
     ("history", Some(0), (1390., 890.)),
     ("notes", Some(0), (1390., 890.)),
+    ("obsidian", Some(0), (1390., 890.)),
     ("automations", Some(0), (1390., 890.)),
     ("todos", Some(0), (1390., 890.)),
     ("todo-details", Some(0), (1390., 890.)),
@@ -58,6 +59,7 @@ const SHOTS: &[(&str, Option<usize>, (f32, f32))] = &[
     ("settings-archive", None, (1390., 890.)),
     ("settings-worktrees", None, (1390., 890.)),
     ("settings-notes", None, (1390., 890.)),
+    ("settings-obsidian", None, (1390., 890.)),
     ("settings-todos", None, (1390., 890.)),
     ("settings-github", None, (1390., 890.)),
     ("diff", Some(0), (1390., 890.)),
@@ -131,6 +133,40 @@ fn seed_project(root: &std::path::Path) {
     write("README.md", "# Glide\n");
 }
 
+/// A small throwaway vault for the Obsidian scenes: a linked note at the top, a folder
+/// with the note it links to. Never the user's own vault.
+pub(super) fn seed_vault(root: &std::path::Path) {
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "Home.md",
+        "---\ntitle: Home\ntags: [index, glide]\n---\n# Home\n\nStart with [[Idea]] for the spring that lands.\n\n- Probes record bounds in prepaint\n- The thumb paints after every prepaint\n",
+    );
+    write(
+        "Projects/Idea.md",
+        "# Idea\n\nThe thumb springs on the **GLIDE** curve and lands in 0.18 s.\n\nBack to [[Home]].\n",
+    );
+    write(
+        "Projects/Checklist.md",
+        "1. Capture both themes\n2. Run the full suite\n",
+    );
+}
+
+/// Turn the feature on (or off) through the app-wide preferences, as Settings does. The
+/// first window of a run fixes the shared preferences, so a scene's own saved layout
+/// cannot enable it. Point it at `vault` so the scene opens a real folder.
+pub(super) fn set_obsidian(cx: &mut gpui::App, vault: Option<&std::path::Path>) {
+    crate::preference_writes::remember(cx, |prefs| {
+        prefs.obsidian = vault.is_some();
+        if let Some(vault) = vault {
+            prefs.obsidian_vault = Some(vault.to_string_lossy().into_owned());
+        }
+    });
+}
+
 fn rows(pairs: &[(&str, &str)]) -> Vec<foundry_core::transcript::Row> {
     pairs
         .iter()
@@ -152,6 +188,8 @@ fn fluid_capture() {
     let project_path = scratch.path().join("glide");
     seed_project(&project_path);
     let project = project_path.to_str().unwrap();
+    let vault_path = scratch.path().join("vault");
+    seed_vault(&vault_path);
     let fixture_db = scratch.path().join("fixtures.sqlite");
     let store = Arc::new(Mutex::new(Store::test(&fixture_db).unwrap()));
     {
@@ -385,6 +423,14 @@ fn fluid_capture() {
                 )
                 .unwrap();
             cx.run_until_parked();
+            let obsidian_scene = matches!(*name, "obsidian" | "settings-obsidian");
+            if obsidian_scene {
+                cx.update_window(window.into(), |_, _, cx| {
+                    set_obsidian(cx, Some(&vault_path))
+                })
+                .unwrap();
+                cx.run_until_parked();
+            }
             if first_run {
                 window
                     .update(&mut cx, |shell, _, _| {
@@ -477,6 +523,7 @@ fn fluid_capture() {
                     "settings-archive" => Section::Archive,
                     "settings-worktrees" => Section::Worktrees,
                     "settings-notes" => Section::Notes,
+                    "settings-obsidian" => Section::Obsidian,
                     "settings-todos" => Section::Todos,
                     "settings-github" => Section::Github,
                     _ => Section::Appearance,
@@ -535,6 +582,7 @@ fn fluid_capture() {
                         cx,
                     ),
                     "notes" => shell.open_notes(window, cx),
+                    "obsidian" => shell.open_obsidian(window, cx),
                     "automations" => shell.open_automations(window, cx),
                     "todos" => shell.open_todos(window, cx),
                     "todo-details" => shell.open_todos(window, cx),
@@ -650,6 +698,26 @@ fn fluid_capture() {
                     .unwrap();
                 cx.run_until_parked();
             }
+            if *name == "obsidian" {
+                // The scan runs on a worker thread; once its index lands, show a note so
+                // the capture holds the tree and the preview.
+                window
+                    .update(&mut cx, |_, _, cx| {
+                        let vault = crate::obsidian::vault(cx);
+                        assert_eq!(vault.read(cx).root(), Some(vault_path.as_path()));
+                        vault.update(cx, |vault, cx| vault.rescan(cx));
+                    })
+                    .unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                cx.run_until_parked();
+                window
+                    .update(&mut cx, |shell, window, cx| {
+                        let page = shell.page_tabs.obsidian.clone().expect("the page is open");
+                        page.update(cx, |page, cx| page.select("Projects/Idea.md", window, cx));
+                    })
+                    .unwrap();
+                cx.run_until_parked();
+            }
             if name.starts_with("bot") {
                 let new = *name == "bot-new";
                 window
@@ -740,6 +808,12 @@ fn fluid_capture() {
                                 .update(cx, |input, cx| input.set_text(String::new(), cx))
                         });
                     })
+                    .unwrap();
+                cx.run_until_parked();
+            }
+            if obsidian_scene {
+                // The preferences are shared; later scenes show the default sidebar.
+                cx.update_window(window.into(), |_, _, cx| set_obsidian(cx, None))
                     .unwrap();
                 cx.run_until_parked();
             }

@@ -4,6 +4,24 @@ use std::path::PathBuf;
 pub(crate) struct StartOrchestration(pub foundry_core::orchestration::Plan);
 pub(crate) struct StopOrchestration;
 
+use crate::composer::composer_completion::{OVERSIZED_NOTICE, chip_notice};
+
+/// Whether a measured attachment shows the chip notice.
+fn oversized(path: &std::path::Path, bytes: u64) -> bool {
+    chip_notice(bytes, foundry_core::composer::image_mime(path).is_some()).is_some()
+}
+
+/// Pair each attachment with its size, off the UI thread, so chips never stat files.
+fn measured(paths: Vec<PathBuf>) -> Vec<(PathBuf, u64)> {
+    paths
+        .into_iter()
+        .map(|path| {
+            let bytes = path.metadata().map_or(0, |meta| meta.len());
+            (path, bytes)
+        })
+        .collect()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManagedAvailability {
     Pending,
@@ -243,7 +261,7 @@ impl Conversation {
                 all.push(path);
             }
             foundry_core::composer::validate_attachments(&all)?;
-            Ok(all.split_off(existing))
+            Ok(measured(all.split_off(existing)))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -275,7 +293,7 @@ impl Conversation {
         all.extend(incoming.iter().cloned());
         self.attaching = true;
         let work = cx.background_executor().spawn(async move {
-            foundry_core::composer::validate_attachments(&all).map(|_| incoming)
+            foundry_core::composer::validate_attachments(&all).map(|_| measured(incoming))
         });
         cx.spawn(async move |this, cx| {
             let result = work.await;
@@ -288,7 +306,7 @@ impl Conversation {
     }
     fn finish_attachment_read(
         &mut self,
-        result: Result<Vec<PathBuf>, String>,
+        result: Result<Vec<(PathBuf, u64)>, String>,
         cx: &mut Context<Self>,
     ) {
         self.attaching = false;
@@ -298,11 +316,19 @@ impl Conversation {
         match result {
             Ok(paths) => {
                 // Keep removals made while the background validation ran.
-                for path in paths {
+                for (path, bytes) in paths {
+                    // The latest read of a path decides, so re-adding a trimmed file clears it.
+                    if oversized(&path, bytes) {
+                        self.oversized.insert(path.clone());
+                    } else {
+                        self.oversized.remove(&path);
+                    }
                     if !self.attachments.contains(&path) {
                         self.attachments.push(path);
                     }
                 }
+                let attachments = &self.attachments;
+                self.oversized.retain(|path| attachments.contains(path));
                 self.attachment_error = None;
             }
             Err(error) => self.attachment_error = Some(error),
@@ -311,6 +337,45 @@ impl Conversation {
         self.add_attachments(pending, cx);
         self.persist_composer(cx);
         cx.notify();
+    }
+    /// Measure attachments that arrived without the attachment read (a restored draft,
+    /// an edited last turn, a recovered send) off the UI thread, then rebuild `oversized`.
+    /// The newest list wins: a result for a list that changed meanwhile is dropped and
+    /// the current list is measured instead, so no attached path is left unmeasured.
+    pub(super) fn remeasure_attachments(&mut self, cx: &mut Context<Self>) {
+        let attachments = &self.attachments;
+        self.oversized.retain(|path| attachments.contains(path));
+        if self.attachments.is_empty() {
+            self.measuring = None;
+            return;
+        }
+        let mut paths = self.attachments.clone();
+        // Replacing the task drops a measurement this one supersedes.
+        self.measuring = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let measure = paths.clone();
+                let sizes = cx
+                    .background_executor()
+                    .spawn(async move { measured(measure) })
+                    .await;
+                let changed = this.update(cx, |this, cx| {
+                    if this.attachments != paths {
+                        return Some(this.attachments.clone());
+                    }
+                    this.oversized = sizes
+                        .into_iter()
+                        .filter(|(path, bytes)| oversized(path, *bytes))
+                        .map(|(path, _)| path)
+                        .collect();
+                    cx.notify();
+                    None
+                });
+                match changed {
+                    Ok(Some(current)) => paths = current,
+                    _ => return,
+                }
+            }
+        }));
     }
     pub(crate) fn attachment_draft_generation(&self) -> u64 {
         self.composer_draft.generation()
@@ -454,6 +519,7 @@ impl Conversation {
                             .child(remove)
                             .into_any_element();
                     }
+                    let oversized = self.oversized.contains(path);
                     div()
                         .id(("attachment", ix))
                         .flex()
@@ -467,7 +533,23 @@ impl Conversation {
                         .child(foundry_ui::file_icons::file_type_icon(
                             &label, false, false, 14.,
                         ))
-                        .child(div().max_w(px(190.)).truncate().child(label))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .child(div().max_w(px(190.)).truncate().child(label))
+                                .when(oversized, |d| {
+                                    d.child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("composer-attachment-notice-{ix}")
+                                            })
+                                            .text_size(px(10.))
+                                            .text_color(status(StatusColor::Warning, 1.))
+                                            .child(OVERSIZED_NOTICE),
+                                    )
+                                }),
+                        )
                         .child(remove)
                         .into_any_element()
                 }))
@@ -727,6 +809,8 @@ impl Conversation {
 
 #[cfg(test)]
 mod annotation_tests;
+#[cfg(test)]
+mod tests;
 
 impl crate::image_lightbox::AnnotationDraft for gpui::WeakEntity<Conversation> {
     fn begin(&self, cx: &mut gpui::App) -> Option<u64> {

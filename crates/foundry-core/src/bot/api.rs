@@ -300,7 +300,8 @@ fn validate_workspace(action: &str, input: &Value) -> Result<(), String> {
                 "item" => Some("itemKey"),
                 "bot" | "botDocument" => Some("bot"),
                 "file" => Some("path"),
-                "notes" | "todos" | "automations" | "terminal" | "search" | "codebase" => None,
+                "notes" | "todos" | "obsidian" | "automations" | "terminal" | "search"
+                | "codebase" => None,
                 _ => return Err("Unknown workspace pane kind".into()),
             };
             if let Some(key) = required {
@@ -445,6 +446,7 @@ mod tests {
         .is_err());
         assert!(validate("codebase.configure", &json!({"enabled":true})).is_ok());
         assert!(validate("workspace.open", &json!({"kind":"codebase"})).is_ok());
+        assert!(validate("workspace.open", &json!({"kind":"obsidian"})).is_ok());
         for action in ["codebase.status", "codebase.tools", "codebase.query"] {
             assert!(is_read_only(action));
             assert!(minion_allowed(action));

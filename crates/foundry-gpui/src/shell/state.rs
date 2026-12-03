@@ -37,6 +37,7 @@ pub(super) struct PageTabs {
     pub(super) bot_document_tabs: HashMap<i64, Entity<crate::bots::BotDocumentPane>>,
     pub(super) bot_pane_views: HashMap<i64, Entity<app_panes::BotPaneView>>,
     pub(super) todos_page: Option<Entity<crate::todos::TodosPage>>,
+    pub(super) obsidian: Option<Entity<crate::obsidian::ObsidianPage>>,
 }
 
 pub(super) struct AppPages {
@@ -54,7 +55,13 @@ pub(super) struct AppPages {
     pub(super) search: Option<search::Open>,
     pub(super) parked_search: Option<search::Open>,
     pub(super) saved_search: Option<(String, foundry_core::search::Scope)>,
+    /// The pane close the vault page refused while its draft saved, run again by the same
+    /// path once the page says the save landed.
+    pub(super) obsidian_close: Option<RetryClose>,
 }
+
+/// A close request, kept to run again by the path that first made it.
+pub(super) type RetryClose = Box<dyn FnOnce(&mut Shell, &mut Window, &mut Context<Shell>)>;
 
 pub(crate) struct WindowState {
     /// useTrafficLightsVisible: fullscreen hides the native buttons, so the
